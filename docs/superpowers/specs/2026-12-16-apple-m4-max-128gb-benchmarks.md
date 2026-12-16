@@ -40,7 +40,7 @@ See the [serving recipe](../../../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md)
 | **`Q5_K`** | `32768×4096` (`92.3 MB`) | `0.79 ms` | **`116.4 GB/s`** | **27.5%** | Profile kernel |
 | **`NVFP4`** | `32768×4096` (`75.5 MB`) | `0.77 ms` | **`97.4 GB/s`** | **23.0%** | Profile kernel |
 
-The `116.9 GB/s` measurement is from the M4 Max, not the 10-core M4 (`96.4 GB/s` streaming peak). Bandwidth alone cannot identify the limiting resource. On a 40-core M4 Max (`422.9 GB/s`), `IQ4_XS`, `Q5_K`, and `NVFP4` GEMV reach only 23–28% of memory bandwidth. *(PR #41 in `v0.4.10` updated `gemv_kq.metal` and `gemv_id_misc.metal` for Flint, leaving `gemv_l4t.metal` `IQ4_XS` untouched.)*
+The `116.9 GB/s` measurement is from the M4 Max, not the 10-core M4 (`96.4 GB/s` streaming peak). Subsequent warm runs on `917b3f8` showed `IQ4_XS` (`436.5 GB/s`, `100.7%` of `433.5 GB/s` roof) and `NVFP4` (`395.1 GB/s`, `91.1%`) saturate DRAM once boosted—the `116.9 GB/s` and `97.4 GB/s` figures above were a cold-clock 2-warmup DVFS artifact immediately following CPU-side buffer initialization in `metal_m4_bench.rs`. Full-graph profiling pointed instead to `gemv_q8`, `kq_dense` (`Q6_K K=256`), and grouped-MoE `Q4_K` occupancy ([PR #47](https://github.com/lunaroute/lunatic-local/pull/47)).
 
 ---
 
@@ -188,9 +188,9 @@ These are reports from the benchmark campaign, not a retest of every issue on th
    - Even after PR #37 (`v0.4.9`) clamped `max_tokens` to `max_model_len`, an oversized prompt still causes Qwen 4 to return a silent empty HTTP 200 SSE stream (`0.105 s`) and causes Inkling to panic in `tokio-rt-worker` at `crates/vk/src/metal.rs:697` (`read_buf_at` bounds assert), poisoning the engine lock (`503`) for subsequent requests. [PR #44](https://github.com/lunaroute/lunatic-local/pull/44) proposes validating the prompt length before generation.
 3. **Inkling 2 Mini prefix-cache miss at `112.9K`:**
    - Turn-2 prefix cache hit cleanly at `4,178` (`425.8 ms`) and `31,793` (`619.3 ms`), but missed completely at `112,921` (`cached_tokens=0`, `503.1 s` Turn-2 TTFT).
-   - At `8c17940`, `InklingPrefixCache` in `crates/model/src/inkling_gpu.rs` skips snapshots larger than `PREFIX_CACHE_MAX_BYTES` (1.5 GiB). Full-attention KV grows with prefix length. Check `approx_bytes` at insertion before treating the miss as a defect; snapshot size was not recorded.
-4. **40-core GEMV profiling (`IQ4_XS`, `Q5_K`, `NVFP4`):**
-   - Profile occupancy, memory traffic and instruction throughput before choosing a kernel optimization. Different quantization formats need not reach the same effective bandwidth.
+   - At `8c17940`, `InklingPrefixCache` in `crates/model/src/inkling_gpu.rs` skips snapshots larger than `PREFIX_CACHE_MAX_BYTES` (1.5 GiB). Full-attention KV grows with prefix length. [PR #47](https://github.com/lunaroute/lunatic-local/pull/47) replaces this fixed cap with `max_mem_alloc_size / 12` clamped to `[1.5 GiB, 8 GiB]` (with `LUNATIC_PREFIX_CACHE_MB` override and a pre-readback size check).
+4. **40-core GEMV & full-graph profiling (`IQ4_XS`, `Q8`, `Q6_K`, `Q4_K`) → [PR #47](https://github.com/lunaroute/lunatic-local/pull/47):**
+   - Warm microbenchmarks confirmed single-matrix `IQ4_XS` (`436.5 GB/s`) and `NVFP4` (`395.1 GB/s`) already saturate M4 Max DRAM; full 40-layer Qwen 4 profiling isolated the real end-to-end bottlenecks in `gemv_q8` (`-27.2%` at `M=8`), `kq_dense` (`Q6_K K=256` half-warp, `-13.8%`), and `gemv_id_misc` (`Q4_K` SLM/`sh_sum`, `-2.4%`), yielding `+8.3%` Qwen 4 default MTP decode (`125.74 -> 136.22 tok/s`) and `+7.5%` M=8 verify alongside an odd-`n_blocks` truncation fix in `gemv_l4t.metal`.
 5. **UX / Build — `lunatic-local info` Silent Fallback & macOS 27.2 CLT Build:**
    - When Metal init fails, `info` silently reports `LIMIT_GIB = 15.43` (`crates/cli/src/budget.rs:32`) instead of surfacing device init failure. On macOS 27.2 paired with Xcode 16.4, the reported build used Rust `1.100.1` and `DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0`.
 6. **Changes after `8c17940`:**
