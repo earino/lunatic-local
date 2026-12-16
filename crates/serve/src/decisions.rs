@@ -1392,6 +1392,16 @@ pub fn evaluate_decisions(
             .tok
             .encode(&shared_prefix_str)
             .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+        if ids.len() > eng.max_model_len as usize {
+            return Err(mk_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "prompt has {} tokens, exceeding maximum context length of {}",
+                    ids.len(),
+                    eng.max_model_len
+                ),
+            ));
+        }
         // Prime shared state once when there are >= 2 text-only questions so every question hits 100% of state KV!
         if questions.len() > 1 {
             let _ = eng.prime_prefix(&ids);
@@ -1434,7 +1444,17 @@ pub fn evaluate_decisions(
                 .split_prompt_with_images(&full_prompt, encoded_images.len())
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize box prompt: {e}")))?;
             let text_toks: usize = chunks.iter().map(|c| c.len()).sum();
-            total_input_tokens += text_toks + image_tok_count;
+            let prompt_toks = text_toks + image_tok_count;
+            if prompt_toks > eng.max_model_len as usize {
+                return Err(mk_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "prompt has {prompt_toks} tokens, exceeding maximum context length of {}",
+                        eng.max_model_len
+                    ),
+                ));
+            }
+            total_input_tokens += prompt_toks;
             let tok_arc = eng.tok.clone();
             let eos = tok_arc.eos();
             let extra = eng.extra_stops.clone();
@@ -1473,7 +1493,17 @@ pub fn evaluate_decisions(
                 .split_prompt_with_images(&full_prompt, encoded_images.len())
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize mm prompt: {e}")))?;
             let text_toks: usize = chunks.iter().map(|c| c.len()).sum();
-            total_input_tokens += text_toks + image_tok_count;
+            let prompt_toks = text_toks + image_tok_count;
+            if prompt_toks > eng.max_model_len as usize {
+                return Err(mk_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "prompt has {prompt_toks} tokens, exceeding maximum context length of {}",
+                        eng.max_model_len
+                    ),
+                ));
+            }
+            total_input_tokens += prompt_toks;
             eng.eval_logits_mm(&chunks, &encoded_images)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_mm: {e}")))?
         } else {
@@ -1484,6 +1514,16 @@ pub fn evaluate_decisions(
             let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
             full_ids.extend_from_slice(&shared_prefix_ids);
             full_ids.extend_from_slice(&suffix_ids);
+            if full_ids.len() > eng.max_model_len as usize {
+                return Err(mk_err(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "prompt has {} tokens, exceeding maximum context length of {}",
+                        full_ids.len(),
+                        eng.max_model_len
+                    ),
+                ));
+            }
             total_input_tokens += full_ids.len();
             eng.eval_logits(&full_ids)
                 .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?

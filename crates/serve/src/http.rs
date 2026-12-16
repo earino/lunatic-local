@@ -230,6 +230,19 @@ fn clamp_max_tokens(raw: u64, max_model_len: u32) -> usize {
     raw.min(max_model_len as u64) as usize
 }
 
+/// Reject prompts that exceed the model context window before enqueueing GPU work.
+fn check_prompt_len(prompt_tokens: usize, max_model_len: u32) -> Result<(), (StatusCode, String)> {
+    if prompt_tokens > max_model_len as usize {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "prompt has {prompt_tokens} tokens, exceeding maximum context length of {max_model_len}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
 }
@@ -1770,6 +1783,9 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
     if ids.is_empty() {
         return Ok(err_resp("prompt must not be empty", StatusCode::BAD_REQUEST));
     }
+    if let Err((st, msg)) = check_prompt_len(ids.len(), ctx.max_model_len) {
+        return Ok(err_resp(&msg, st));
+    }
     let mut stop_ids = vec![ctx.tok.eos()];
     stop_ids.extend_from_slice(&ctx.extra_stops);
     let prepared = PreparedPrompt { ids, mm: None, stops: stop_ids, qwen4_thinking_open: false, inkling_thinking_open: false, prediction_tokens: None, shadow_views: Vec::new() };
@@ -1883,6 +1899,9 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Err((st, msg)) = check_prompt_len(prepared.ids.len(), ctx.max_model_len) {
+        return Ok(err_resp(&msg, st));
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("chatcmpl-{}", rand_id());
     let model = job.model.clone();
@@ -2226,6 +2245,9 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Err((st, msg)) = check_prompt_len(prepared.ids.len(), ctx.max_model_len) {
+        return Ok(err_resp(&msg, st));
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("resp_{}", rand_id());
     let model = job.model.clone();
@@ -2573,6 +2595,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    if let Err((st, msg)) = check_prompt_len(prepared.ids.len(), ctx.max_model_len) {
+        return Ok(err_resp(&msg, st));
+    }
     let (job, mut rx) = enqueue_prepared(ctx, prepared, req.max_new, req.sample);
     let id = format!("msg_{}", rand_id());
     let model = job.model.clone();
@@ -3010,5 +3035,22 @@ mod access_log_tests {
         let h = health_body("m", false, 1_797_350_000_123);
         assert_eq!(h["status"], "ok");
         assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+    }
+}
+
+#[cfg(test)]
+mod prompt_bounds_tests {
+    use super::check_prompt_len;
+    use hyper::StatusCode;
+
+    #[test]
+    fn accepts_prompts_up_to_max_model_len_and_rejects_overflow() {
+        assert!(check_prompt_len(0, 1024).is_ok());
+        assert!(check_prompt_len(1024, 1024).is_ok());
+
+        let err = check_prompt_len(1025, 1024).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert!(err.1.contains("1025"));
+        assert!(err.1.contains("1024"));
     }
 }

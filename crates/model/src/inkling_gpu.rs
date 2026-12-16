@@ -2596,6 +2596,12 @@ impl InklingGpu {
         if tokens.is_empty() {
             return Ok((None, 0.0));
         }
+        anyhow::ensure!(
+            pos0 as usize + tokens.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            pos0 as usize + tokens.len(),
+            self.ctx
+        );
         let p = self.ensure_prefill_plan(gpu)?;
         let e = self.cfg.n_embd;
         let mut total_secs = 0.0f64;
@@ -3199,6 +3205,12 @@ impl InklingGpu {
         if ids.is_empty() {
             bail!("empty prompt");
         }
+        anyhow::ensure!(
+            ids.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            ids.len(),
+            self.ctx
+        );
         self.reset_state(gpu)?;
         let mut last_slot = 0usize;
         if ids.len() >= 16 {
@@ -3235,6 +3247,12 @@ impl InklingGpu {
         if prompt.is_empty() {
             return Ok(Vec::new());
         }
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         let prefix = self.restore_prefix_or_reset(gpu, None, prompt)?;
         let suffix = &prompt[prefix..];
         let mut rng = Rng::new(sample.map(|(_, s)| s).unwrap_or(1));
@@ -3338,6 +3356,12 @@ impl InklingGpu {
         if prompt.is_empty() || max_new == 0 {
             return Ok((Vec::new(), stats));
         }
+        anyhow::ensure!(
+            prompt.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            prompt.len(),
+            self.ctx
+        );
         let sample_cfg = sample.map(|(sc, _)| sc).filter(|sc| sc.temp > 0.0);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let n_draft = draft.n_draft;

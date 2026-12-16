@@ -1151,6 +1151,13 @@ impl Engine {
         text_chunks: &[Vec<u32>],
         images: &[VisionImage],
     ) -> Result<(Vec<f32>, usize)> {
+        let total_toks: usize = text_chunks.iter().map(|c| c.len()).sum::<usize>()
+            + images.iter().map(|i| i.n_tokens).sum::<usize>();
+        anyhow::ensure!(
+            total_toks <= self.max_model_len as usize,
+            "prompt length {total_toks} exceeds max_model_len {}",
+            self.max_model_len
+        );
         let _ = (text_chunks, images);
         #[cfg(feature = "vulkan")]
         match &mut self.backend {
@@ -1193,6 +1200,13 @@ impl Engine {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        let total_toks: usize = text_chunks.iter().map(|c| c.len()).sum::<usize>()
+            + images.iter().map(|i| i.n_tokens).sum::<usize>();
+        anyhow::ensure!(
+            total_toks <= self.max_model_len as usize,
+            "prompt length {total_toks} exceeds max_model_len {}",
+            self.max_model_len
+        );
         let max_new = max_new.min(self.max_model_len as usize);
         let _ = (text_chunks, images, max_new, sample);
         #[cfg(not(feature = "vulkan"))]
@@ -1231,6 +1245,12 @@ impl Engine {
 
     /// Prime the GPU-resident prefix cache (no-op on architectures without prefix snapshots).
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
+        anyhow::ensure!(
+            prefix.len() <= self.max_model_len as usize,
+            "prompt length {} exceeds max_model_len {}",
+            prefix.len(),
+            self.max_model_len
+        );
         let _ = prefix;
         #[allow(unreachable_code)]
         match &mut self.backend {
@@ -1252,6 +1272,12 @@ impl Engine {
 
     /// Evaluate `ids` in one forward pass and return `(final_step_logits, cached_prefix_tokens)`.
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        anyhow::ensure!(
+            ids.len() <= self.max_model_len as usize,
+            "prompt length {} exceeds max_model_len {}",
+            ids.len(),
+            self.max_model_len
+        );
         let _ = ids;
         #[allow(unreachable_code)]
         match &mut self.backend {
@@ -1329,6 +1355,12 @@ impl Engine {
         shadow_views: &[Vec<u32>],
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
+        anyhow::ensure!(
+            ids.len() <= self.max_model_len as usize,
+            "prompt length {} exceeds max_model_len {}",
+            ids.len(),
+            self.max_model_len
+        );
         let max_new = max_new.min(self.max_model_len as usize);
         let _ = (prediction_tokens, shadow_views);
         let mut count = 0usize;
