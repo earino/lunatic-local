@@ -1,8 +1,8 @@
-# Apple M4 Max (128 GB, 40-Core Metal 4 GPU): 3-Way Frontier, `llama.cpp` Parity & Systems Benchmarks
+# Apple M4 Max (128 GB, 40-Core Metal 4 GPU): 3-Way Frontier, `llama.cpp` Comparisons & Systems Benchmarks
 
 ## Overview
 
-This document memorializes a full systems, kernel ablation, long-context RULER, perplexity/capability parity, and 3-way frontier evaluation on a **40-core Apple M4 Max with 128 GB unified memory** (`MTLGPUFamilyApple9`, `107.52 GiB` Metal recommended working set, **`422.9 GB/s`** streaming DRAM ceiling, **`13.55 TFLOPS/s`** BF16 `simdgroup_matrix` ceiling, macOS 27.2) comparing:
+This report compares throughput, kernel performance, RULER-style retrieval, perplexity and task scores on a **40-core Apple M4 Max with 128 GB unified memory** (`MTLGPUFamilyApple9`, `107.52 GiB` Metal recommended working set, **`422.9 GB/s`** streaming DRAM ceiling, **`13.55 TFLOP/s`** BF16 `simdgroup_matrix` ceiling, macOS 27.2) comparing:
 
 1. **Qwen4-35B-A3B-UD-IQ4_XS** (`unsloth/Qwen4-35B-A3B-GGUF`, 2-shard: `20.52 GB` trunk/MTP + `11.52 GB` Engram PLE)
 2. **Swift-Qwen4-35B-A3B-IQ4_XS** (`ukisai/Swift-Qwen4-35B-A3B-GGUF`, `20.52 GB` trunk/MTP + identical symlinked `11.52 GB` PLE shard)
@@ -14,10 +14,17 @@ This document memorializes a full systems, kernel ablation, long-context RULER, 
 
 ## 1. M4 Max 40-Core Silicon Ceiling (`metal_m4_bench`)
 
-`metal_m4_bench` (`crates/kernels/tests/metal_m4_bench.rs`) establishes the physical bounds of the 40-core M4 Max:
+These are measured peaks, not hardware limits. To repeat the kernel measurements on Apple Silicon at `8c17940`:
+
+```sh
+LUNATIC_REQUIRE_GPU=1 LUNATIC_REQUIRE_METAL4=1 cargo test --locked --release \
+  -p kernels --test metal_m4_bench -- --nocapture
+```
+
+See the [serving recipe](../../../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-max.md) for model setup. The HTTP and evaluation tables are historical results, not a fully reproducible suite. The original model hashes, workload scripts, prompts, seeds, grading harness and raw logs are not included. For a repeat run, record those inputs, the server flags (including draft mode), timing boundaries and cache state alongside the results.
 
 - **Raw GPU DRAM Streaming Roof:** **`422.9 GB/s`**
-- **Matrix Roof (`12288 × 512 × 2048`):** **`13.55 TFLOPS/s`** (`BF16`, `BM=64, BN=64`, 4 WGs/core); `Q8_0` hits **`12.63 TFLOPS/s`** with `BM=64, BN=128` (2 WGs/core) vs `11.10 TFLOPS/s` with `BM=64, BN=64` (4 WGs/core)
+- **Matrix Roof (`12288 × 512 × 2048`):** **`13.55 TFLOP/s`** (`BF16`, `BM=64, BN=64`, 4 WGs/core); `Q8_0` hits **`12.63 TFLOP/s`** with `BM=64, BN=128` (2 WGs/core) vs `11.10 TFLOP/s` with `BM=64, BN=64` (4 WGs/core)
 - **Metal 4 `RecordedCmd` Overhead:** `1,200` barrier-chained dispatches in `2.139 ms` (**`1.78 us / dispatch`**)
 - **Raw `perf_qwen4` / `qwen4exp` Micro-Showdown:** Plain `M=1` `100.21 t/s` (`9.98 ms/step`, peak `103.50 t/s`), `pp512` **`1,436.8 t/s`**
 
@@ -28,12 +35,12 @@ This document memorializes a full systems, kernel ablation, long-context RULER, 
 | `Q6_K` | `16384×4096` (`55.1 MB`) | `0.16 ms` | **`348.0 GB/s`** | **82.3%** | Saturates 40 cores well |
 | `Q8_0` | `16384×4096` (`71.3 MB`) | `0.21 ms` | **`332.7 GB/s`** | **78.7%** | Saturates 40 cores well |
 | `Q4_K` | `32768×4096` (`75.5 MB`) | `0.31 ms` | `247.2 GB/s` | 58.5% | Moderate headroom left |
-| `IQ3_XXS` | `32768×4096` (`51.4 MB`) | `0.26 ms` | `200.1 GB/s` | 47.3% | Latency/ALU-bound |
-| **`IQ4_XS`** | `32768×4096` (`71.3 MB`) | `0.61 ms` | **`116.9 GB/s`** | **27.6%** | Occupancy/ALU ceiling on 40 cores |
-| **`Q5_K`** | `32768×4096` (`92.3 MB`) | `0.79 ms` | **`116.4 GB/s`** | **27.5%** | Occupancy/ALU ceiling on 40 cores |
-| **`NVFP4`** | `32768×4096` (`75.5 MB`) | `0.77 ms` | **`97.4 GB/s`** | **23.0%** | Occupancy/ALU ceiling on 40 cores |
+| `IQ3_XXS` | `32768×4096` (`51.4 MB`) | `0.26 ms` | `200.1 GB/s` | 47.3% | Below streaming peak |
+| **`IQ4_XS`** | `32768×4096` (`71.3 MB`) | `0.61 ms` | **`116.9 GB/s`** | **27.6%** | Profile kernel |
+| **`Q5_K`** | `32768×4096` (`92.3 MB`) | `0.79 ms` | **`116.4 GB/s`** | **27.5%** | Profile kernel |
+| **`NVFP4`** | `32768×4096` (`75.5 MB`) | `0.77 ms` | **`97.4 GB/s`** | **23.0%** | Profile kernel |
 
-*Actionable insight:* On a 10-core `96.4 GB/s` M4, `116.9 GB/s` saturated DRAM completely, hiding the kernel ceiling. On a 40-core M4 Max (`422.9 GB/s`), `IQ4_XS`, `Q5_K`, and `NVFP4` GEMV reach only 23–28% of memory bandwidth. *(PR #41 in `v0.4.10` updated `gemv_kq.metal` and `gemv_id_misc.metal` for Flint, leaving `gemv_l4t.metal` `IQ4_XS` untouched.)*
+The `116.9 GB/s` measurement is from the M4 Max, not the 10-core M4 (`96.4 GB/s` streaming peak). Bandwidth alone cannot identify the limiting resource. On a 40-core M4 Max (`422.9 GB/s`), `IQ4_XS`, `Q5_K`, and `NVFP4` GEMV reach only 23–28% of memory bandwidth. *(PR #41 in `v0.4.10` updated `gemv_kq.metal` and `gemv_id_misc.metal` for Flint, leaving `gemv_l4t.metal` `IQ4_XS` untouched.)*
 
 ---
 
@@ -83,7 +90,7 @@ Each ablation ran interleaved `A-B-B-A` trials on the same idle GPU:
 
 | Experiment | Condition A (Avg) | Condition B (Avg) | Delta |
 |---|---:|---:|---:|
-| PR #32: `v0.4.8` vs `main` (`pp~2K`, 32-tok MoE prefill tiles) | `1,129.3 t/s` | `1,350.0 t/s` | **`+19.54%`** |
+| `v0.4.8` vs `8c17940` (`pp~2K`; includes #32, not isolated) | `1,129.3 t/s` | `1,350.0 t/s` | **`+19.54%`** |
 | PR #33: Qwen4 MTP `default` vs `QWEN4_EXACT_VERIFY=1` + `LUNATIC_MTL_MATH=safe` | `92.84 t/s` | `108.14 t/s` | **`+16.48%`** |
 | `LUNATIC_ICB=0` vs `1` (`MTLIndirectCommandBuffer`, Qwen4 plain) | `92.04 t/s` | `93.28 t/s` | `+1.35%` |
 | `LUNATIC_Q6KP=0` vs `1` (Qwen4 plain) | `90.32 t/s` | `90.83 t/s` | `+0.56%` |
@@ -91,7 +98,7 @@ Each ablation ran interleaved `A-B-B-A` trials on the same idle GPU:
 
 ---
 
-## 4. RULER Long-Context & Multi-Turn Prefix Cache (`4K`–`216K`)
+## 4. RULER-Style Four-Passkey Retrieval & Multi-Turn Prefix Cache (`4K`–`216K`)
 
 Four distinct passkey needles (`ALPHA-7419`, `DELTA-3825`, `SIGMA-9042`, `OMEGA-5163`) followed by a Turn-2 recall query:
 
@@ -120,6 +127,8 @@ Four distinct passkey needles (`ALPHA-7419`, `DELTA-3825`, `SIGMA-9042`, `OMEGA-
 | `slots8_fifo` | 13.40 s | **0.14 s** (**96×**) | **0.14 s** | **16/16** | `[8.19, 22.63, 8.41, 8.69, 8.92]` |
 | `slots8_sjf` | 13.44 s | **0.14 s** (**96×**) | **0.15 s** | **16/16** | `[8.39, 22.15, 8.83, 9.09, 8.56]` |
 
+Both eight-slot modes cached all 16 returns. The ~96× difference is relative to one slot; these medians show no additional TTFT improvement from SJF.
+
 ### 5.2 API Surface Smoke Tests (`/v1/*`)
 
 All three models returned **HTTP 200** across every surface:
@@ -132,7 +141,7 @@ All three models returned **HTTP 200** across every surface:
 
 ---
 
-## 6. 3-Way Frontier Capability Benchmarks & `llama.cpp` Parity
+## 6. 3-Way Frontier Capability Benchmarks & `llama.cpp` Comparisons
 
 All 1,356 graded generations executed programmatically on `lunatic-local main` (`8c17940`) with zero HTTP/server errors (Inkling used `--no-draft`).
 
@@ -153,31 +162,36 @@ All 1,356 graded generations executed programmatically on `lunatic-local main` (
 | **GPQA Diamond** (`T=0.6, max=8K`) | Swift-Qwen4-35B-A3B | 147/198 | **74.2%** | 2,283.1 | 2,579.5 | 88.2 t/s | 31.24 s |
 | **GPQA Diamond** (`T=0.6, max=8K`) | Inkling-2-Mini | 126/198 | **63.6%** | 0 | 2,903.6 | 57.5 t/s | 56.29 s |
 
-*Note:* Overnight AIME 2025 & HumanEval+ runs saw macOS display-sleep thermal/clock throttling (`~45–67 t/s`); daytime LiveCodeBench v6, GPQA Diamond, and controlled systems runs sustained full `85–127 t/s`. On `8c17940`, Inkling emitted CoT inside `content`; PR #38 in `v0.4.9` added dedicated `<|content_thinking|>` and tool-call parsing in `crates/serve/src/inkling_chat.rs`.
+*Note:* Overnight and daytime runs used different workloads, so speed differences cannot be attributed to throttling alone. On `8c17940`, Inkling emitted CoT inside `content`; zeros in the thinking column mean not separately counted, not absence of reasoning. PR #38 in `v0.4.9` added dedicated `<|content_thinking|>` and tool-call parsing in `crates/serve/src/inkling_chat.rs`.
 
-### 6.2 Perplexity & `HumanEval+` Parity Cross-Check (`lunatic-local` vs `llama.cpp 1.1.1`)
+### 6.2 Perplexity smoke tests and HumanEval+ outcomes
+
+The tools scored different token ranges. These PPL results do **not** test numerical parity. A direct comparison requires identical input bytes, token IDs, context, warm-up and scored positions.
 
 - **Perplexity (`repo/README.md`):**
   - **Qwen4-35B-A3B (`IQ4_XS`):** `perf_qwen4` (`0..1024`) = **`6.5799`** vs `llama-perplexity` (`512..1024`) = **`5.8154`**
-  - **Inkling-2-Mini (`IQ4_XS`):** `perf_inkling` (`0..1400`) = **`4.5997`** vs `llama-perplexity` (`512..1024`) = **`4.5302`** (`1.5%` delta; `perf_*` scores full cold sequence from token 0)
-- **Deterministic `HumanEval+` (`T = 0.0`):**
-  - **Qwen4 Spec vs Plain (`n=30`):** **93.3% Plus (100.0% Base)** vs **90.0% Plus (96.7% Base)** (`29/30` exact agreement)
-  - **Qwen4 Spec vs `llama.cpp 1.1.1` (`n=50`):** **78.0% Plus (98.0% Base)** vs **78.0% Plus (96.0% Base)** (`48/50` exact agreement)
+  - **Inkling-2-Mini (`IQ4_XS`):** `perf_inkling` (`0..1400`) = **`4.5997`** vs `llama-perplexity` (`512..1024`) = **`4.5302`** (`perf_*` scores the cold sequence from token 0)
+- **Greedy `HumanEval+` (`T = 0.0`):** Agreement refers to task outcomes, not identical generated code or token IDs.
+  - **Qwen4 Spec vs Plain (`n=30`):** **93.3% Plus (100.0% Base)** vs **90.0% Plus (96.7% Base)** (`29/30` matching outcomes)
+  - **Qwen4 Spec vs `llama.cpp 1.1.1` (`n=50`):** **78.0% Plus (98.0% Base)** vs **78.0% Plus (96.0% Base)** (`48/50` matching outcomes)
 
 ---
 
-## 7. Actionable Defects & Optimization Opportunities (plus `v0.4.9–v0.4.10` Delta)
+## 7. Observations and follow-ups
 
-1. **BUG — Inkling 2 Mini DSpark Broken on Metal 4 (`0%` Accept + `3/5` Greedy Parity Failure):**
-   - `perf_inkling --draft dspark-Inkling-2-Mini-Q8_0.gguf --verify-parity` fails (`3/5` exact: prompts #3 & #4 diverge at tokens 34 and 59; `accept = 0/0, 0/6, 0/6, 0/5, 0/4`), and HTTP DSpark (`48.6 t/s`) is slower than plain (`67.9 t/s`).
-   - `llama-server -md dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 3` on the exact same GGUFs doubles speed (`12.5–14.7 -> 23.5–32.1 t/s`), confirming a Metal 4 runtime/kernel defect. *(Follow-up PR #2.)*
+These are reports from the benchmark campaign, not a retest of every issue on the release tag. Follow-up PRs are linked separately.
+
+1. **Inkling 2 Mini DSpark on Metal 4 (0/21 drafts accepted; 3/5 exact greedy matches):**
+   - `perf_inkling --model "$inkling" --draft dspark-Inkling-2-Mini-Q8_0.gguf --verify-parity` fails (`3/5` exact: prompts #3 & #4 diverge at tokens 34 and 59; `accept = 0/0, 0/6, 0/6, 0/5, 0/4`), and HTTP DSpark (`48.6 t/s`) is slower than plain (`67.9 t/s`).
+   - `llama-server -md dspark-Inkling-2-Mini-Q8_0.gguf --spec-draft-n-max 3` on the exact same GGUFs doubles speed (`12.5–14.7 -> 23.5–32.1 t/s`). That comparison alone does not isolate a cause. [PR #43](https://github.com/lunaroute/lunatic-local/pull/43) investigates the `M=3` Metal threadgroup allocation.
 2. **BUG — Oversized Prompts (`prompt_tokens > --ctx`) Bypass HTTP 400 Validation:**
-   - Even after PR #37 (`v0.4.9`) clamped `max_tokens` to `max_model_len`, an oversized prompt still causes Qwen 4 to return a silent empty HTTP 200 SSE stream (`0.105 s`) and causes Inkling to panic in `tokio-rt-worker` at `crates/vk/src/metal.rs:697` (`read_buf_at` bounds assert), poisoning the engine lock (`503`) for subsequent requests. *(Follow-up PR #3.)*
-3. **BUG — Inkling 2 Mini Prefix-Cache Miss at `112.9K`:**
-   - RULER Turn-2 prefix cache hit cleanly at `4,178` (`425.8 ms`) and `31,793` (`619.3 ms`), but missed completely at `112,921` (`cached_tokens=0`, `503.1 s` Turn-2 TTFT).
-4. **PERF — 40-Core GEMV Occupancy Ceiling (`IQ4_XS` / `Q5_K` / `NVFP4`):**
-   - Raising occupancy/vectorization in `gemv_l4t.metal` (`IQ4_XS`: `116.9 GB/s` = `27.6%` of `422.9 GB/s`) toward `Q6_K` (`348.0 GB/s`, `82.3%`) represents the single largest remaining Qwen4/Inkling M4 Max decode win.
+   - Even after PR #37 (`v0.4.9`) clamped `max_tokens` to `max_model_len`, an oversized prompt still causes Qwen 4 to return a silent empty HTTP 200 SSE stream (`0.105 s`) and causes Inkling to panic in `tokio-rt-worker` at `crates/vk/src/metal.rs:697` (`read_buf_at` bounds assert), poisoning the engine lock (`503`) for subsequent requests. [PR #44](https://github.com/lunaroute/lunatic-local/pull/44) proposes validating the prompt length before generation.
+3. **Inkling 2 Mini prefix-cache miss at `112.9K`:**
+   - Turn-2 prefix cache hit cleanly at `4,178` (`425.8 ms`) and `31,793` (`619.3 ms`), but missed completely at `112,921` (`cached_tokens=0`, `503.1 s` Turn-2 TTFT).
+   - At `8c17940`, `InklingPrefixCache` in `crates/model/src/inkling_gpu.rs` skips snapshots larger than `PREFIX_CACHE_MAX_BYTES` (1.5 GiB). Full-attention KV grows with prefix length. Check `approx_bytes` at insertion before treating the miss as a defect; snapshot size was not recorded.
+4. **40-core GEMV profiling (`IQ4_XS`, `Q5_K`, `NVFP4`):**
+   - Profile occupancy, memory traffic and instruction throughput before choosing a kernel optimization. Different quantization formats need not reach the same effective bandwidth.
 5. **UX / Build — `lunatic-local info` Silent Fallback & macOS 27.2 CLT Build:**
-   - When Metal init fails, `info` silently reports `LIMIT_GIB = 15.43` (`crates/cli/src/budget.rs:32`) instead of surfacing device init failure. On macOS 27.2 paired with Xcode 16.4, building requires `Rust 1.100.1+` and `DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0`.
-6. **Delta Since `8c17940` (`v0.4.9–v0.4.10`, `917b3f8`):**
-   - PR #36 added compact grow-on-demand `--slots` banks (UMA memory win; same `0.14 s` cached latency); PR #37 added `max_tokens` clamp + panic recovery; PR #38 added Inkling tool/thinking parsing; PR #41 optimized Flint (`gemv_kq.metal` / `gemv_id_misc.metal`). Items 1–5 above remain open on `917b3f8`.
+   - When Metal init fails, `info` silently reports `LIMIT_GIB = 15.43` (`crates/cli/src/budget.rs:32`) instead of surfacing device init failure. On macOS 27.2 paired with Xcode 16.4, the reported build used Rust `1.100.1` and `DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0`.
+6. **Changes after `8c17940`:**
+   - `v0.4.9` includes grow-on-demand slot banks (#36), output token limits and poisoned-lock handling (#37), and Inkling tool/thinking parsing (#38). `v0.4.10` (`7baf4f6`) includes Flint optimizations (#41). The later CUDA commit `917b3f8` (#40) is not part of that tag.
