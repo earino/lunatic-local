@@ -79,8 +79,8 @@ kernel void main0(
 ) {
 #if SPEC_0 == 5u || SPEC_0 == 6u || SPEC_0 == 7u
     constexpr uint SB_STRIDE = 17u;
-    constexpr uint SH_SB     = SPEC_5 ? SPEC_5 * 8u : (M >= 4u) ? 256u : 128u; // M<=2: 9.2 KiB (3 WGs/core!); M>=4: 18.4 KiB (2x bigger TILE_K -> 2x fewer barriers!)
     constexpr uint TILE_K    = (M == 1u) ? 16u : ((M <= 4u) ? 8u : ((M <= 8u) ? 4u : 2u));
+    constexpr uint SH_SB     = SPEC_5 ? (M * min(TILE_K, SPEC_5) * 8u) : (M * TILE_K * 8u); // Exact M*TILE_K*8 fit (M<=2: 128; M=3: 192; M=4: 256)
     threadgroup half2 sh_af[SH_SB * SB_STRIDE];
     threadgroup float sh_sa[SH_SB];
     #if SPEC_0 == 5u || SPEC_0 == 6u
