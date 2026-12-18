@@ -13,6 +13,7 @@ pub const NEMOTRON_H_OPS_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/
 pub const NEMOTRON_H_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_h_attn.spv"));
 pub const NEMOTRON_H_MOE_MM_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_h_moe_mm.spv"));
 pub const NEMOTRON_H_MOE_MM_WMMA_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_h_moe_mm_wmma.spv"));
+pub const NEMOTRON_H_SSD_CHUNK_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nemotron_h_ssd_chunk.spv"));
 
 pub const NH_OP_RMSNORM_Q8: u32 = 0;
 pub const NH_OP_RES_ADD_RMSNORM_Q8: u32 = 1;
@@ -77,6 +78,14 @@ pub fn pipe_nh_op(gpu: &Gpu, spec_op: u32, bufs: [&Buf; 8]) -> Result<Pipe> {
         gpu.new_pipe_sg(NEMOTRON_H_OPS_SPV, &bufs, 32, 256, &[(0, spec_op)], 32)
     } else {
         gpu.new_pipe(NEMOTRON_H_OPS_SPV, &bufs, 32, 256, &[(0, spec_op)])
+    }
+}
+
+pub fn pipe_nh_ssd_chunk(gpu: &Gpu, bufs: [&Buf; 6]) -> Result<Pipe> {
+    if gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32 {
+        gpu.new_pipe_sg(NEMOTRON_H_SSD_CHUNK_SPV, &bufs, 32, 256, &[], 32)
+    } else {
+        gpu.new_pipe(NEMOTRON_H_SSD_CHUNK_SPV, &bufs, 32, 256, &[])
     }
 }
 

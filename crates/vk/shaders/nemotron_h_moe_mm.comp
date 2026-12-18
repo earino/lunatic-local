@@ -252,7 +252,8 @@ void load_w32(uint eid, uint r_base, uint b32) {
             sh_a[dst + 3u] = f16vec2(vec2(float(int((w1 >> 16u) & 63u) - 32), float(int((w1 >> 24u) & 63u) - 32)) * sc_half);
         } else if (FMT == 5u) {
             uint blk32 = total_row * n_blk32 + b32;
-            float d = pr_h16(blk32 * 2u);
+            uint d_word = pr.params[blk32 >> 1u];
+            float d = unpackHalf2x16(((blk32 & 1u) == 0u) ? (d_word & 0xFFFFu) : (d_word >> 16u)).x;
             uint cb = blk32 * 8u + j4 * 2u;
             uint c0 = cd.codes[cb];
             uint c1 = cd.codes[cb + 1u];
@@ -409,11 +410,29 @@ void load_w32(uint eid, uint r_base, uint b32) {
         } else if (FMT >= 15u && FMT <= 19u) {
             uint PB = (FMT == 15u || FMT == 19u) ? 2u : ((FMT == 16u) ? 4u : ((FMT == 17u) ? 6u : 8u));
             uint blk32 = total_row * n_blk32 + b32;
-            uint pb = blk32 * PB;
-            float d = pr_h16(pb);
-            float m_val = (FMT == 15u) ? (-8.0 * d) : ((FMT == 17u) ? (-16.0 * d) : ((FMT == 19u) ? 0.0 : pr_h16(pb + 2u)));
-            uint qh = (FMT == 17u) ? (pr8(pb+2u)|(pr8(pb+3u)<<8u)|(pr8(pb+4u)<<16u)|(pr8(pb+5u)<<24u))
-                    : ((FMT == 18u) ? (pr8(pb+4u)|(pr8(pb+5u)<<8u)|(pr8(pb+6u)<<16u)|(pr8(pb+7u)<<24u)) : 0u);
+            float d;
+            float m_val;
+            uint qh = 0u;
+            if (FMT == 17u) {
+                uint pb = blk32 * 6u;
+                uint pw0 = pr.params[pb >> 2u];
+                uint pw1 = pr.params[(pb >> 2u) + 1u];
+                if ((pb & 2u) == 0u) {
+                    d = unpackHalf2x16(pw0 & 0xFFFFu).x;
+                    qh = (pw0 >> 16u) | ((pw1 & 0xFFFFu) << 16u);
+                } else {
+                    d = unpackHalf2x16(pw0 >> 16u).x;
+                    qh = pw1;
+                }
+                m_val = -16.0 * d;
+            } else {
+                uint pb = blk32 * PB;
+                d = pr_h16(pb);
+                m_val = (FMT == 15u) ? (-8.0 * d) : ((FMT == 19u) ? 0.0 : pr_h16(pb + 2u));
+                if (FMT == 18u) {
+                    qh = pr8(pb+4u)|(pr8(pb+5u)<<8u)|(pr8(pb+6u)<<16u)|(pr8(pb+7u)<<24u);
+                }
+            }
             uint sh = (j4 >> 1u) * 4u;
             uint co = blk32 * 4u + (j4 & 1u) * 2u;
             uint qx = (cd.codes[co]      >> sh) & 0x0F0F0F0Fu;

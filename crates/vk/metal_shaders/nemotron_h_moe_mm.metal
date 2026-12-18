@@ -32,8 +32,8 @@ struct Pc {
 constexpr constant uint BM       = 128u;
 constexpr constant uint BN       = 32u;
 constexpr constant uint BK       = 32u;
-constexpr constant uint STRIDE_H = 36u;
-constexpr constant uint STRIDE2  = STRIDE_H >> 1u; // 18 half2 (36 half) per row
+constexpr constant uint STRIDE_H = 32u;
+constexpr constant uint STRIDE2  = STRIDE_H >> 1u; // 16 half2 (32 half) per row
 
 constexpr constant uint WG_MOE = 256u;
 constexpr constant uint N_SG   = 8u;
@@ -262,15 +262,15 @@ inline void load_w32(
 #elif SPEC_1 == 5u
         // FMT == 5 (Q8_0): works for ANY K % 32 == 0!
         uint blk32 = total_row * n_blk32 + b32;
-        float d = pr_h16_moe(params, blk32 * 2u);
-        uint cb = blk32 * 8u + j4 * 2u;
-        char4 c0 = as_type<char4>(codes[cb]);
-        char4 c1 = as_type<char4>(codes[cb + 1u]);
+        half hd = reinterpret_cast<device const half*>(params)[blk32];
+        uint2 cw = *reinterpret_cast<device const uint2*>(codes + blk32 * 8u + j4 * 2u);
+        char4 c0 = as_type<char4>(cw.x);
+        char4 c1 = as_type<char4>(cw.y);
         uint dst = dst_row + j4 * 4u;
-        sh_a[dst + 0u] = half2(float2(float(c0.x), float(c0.y)) * d);
-        sh_a[dst + 1u] = half2(float2(float(c0.z), float(c0.w)) * d);
-        sh_a[dst + 2u] = half2(float2(float(c1.x), float(c1.y)) * d);
-        sh_a[dst + 3u] = half2(float2(float(c1.z), float(c1.w)) * d);
+        sh_a[dst + 0u] = half2(half(c0.x), half(c0.y)) * hd;
+        sh_a[dst + 1u] = half2(half(c0.z), half(c0.w)) * hd;
+        sh_a[dst + 2u] = half2(half(c1.x), half(c1.y)) * hd;
+        sh_a[dst + 3u] = half2(half(c1.z), half(c1.w)) * hd;
 #elif SPEC_1 == 6u
         device const uchar* pb8 = reinterpret_cast<device const uchar*>(params) + (total_row * n_blk256 + b256) * 46u;
         float d = float(*reinterpret_cast<device const half*>(pb8));
@@ -421,35 +421,44 @@ inline void load_w32(
         // FMT == 15 (Q4_0), 16 (Q4_1), 17 (Q5_0), 18 (Q5_1), 19 (IQ4_NL): works for ANY K % 32 == 0!
         constexpr uint PB = (FMT == 15u || FMT == 19u) ? 2u : ((FMT == 16u) ? 4u : ((FMT == 17u) ? 6u : 8u));
         uint blk32 = total_row * n_blk32 + b32;
-        uint pb = blk32 * PB;
-        float d = pr_h16_moe(params, pb);
-        float m_val = (FMT == 15u) ? (-8.0f * d) : ((FMT == 17u) ? (-16.0f * d) : ((FMT == 19u) ? 0.0f : pr_h16_moe(params, pb + 2u)));
-        uint qh = (FMT == 17u) ? (pr8_moe(params, pb+2u)|(pr8_moe(params, pb+3u)<<8u)|(pr8_moe(params, pb+4u)<<16u)|(pr8_moe(params, pb+5u)<<24u))
-                : ((FMT == 18u) ? (pr8_moe(params, pb+4u)|(pr8_moe(params, pb+5u)<<8u)|(pr8_moe(params, pb+6u)<<16u)|(pr8_moe(params, pb+7u)<<24u)) : 0u);
+        float d;
+        float m_val;
+        uint qh = 0u;
+        if (FMT == 17u) {
+            device const ushort* p16 = reinterpret_cast<device const ushort*>(params) + blk32 * 3u;
+            d = float(as_type<half>(p16[0]));
+            m_val = -16.0f * d;
+            qh = uint(p16[1]) | (uint(p16[2]) << 16u);
+        } else {
+            uint pb = blk32 * PB;
+            d = pr_h16_moe(params, pb);
+            m_val = (FMT == 15u) ? (-8.0f * d) : ((FMT == 19u) ? 0.0f : pr_h16_moe(params, pb + 2u));
+            if (FMT == 18u) {
+                qh = pr8_moe(params, pb+4u)|(pr8_moe(params, pb+5u)<<8u)|(pr8_moe(params, pb+6u)<<16u)|(pr8_moe(params, pb+7u)<<24u);
+            }
+        }
         uint sh = (j4 >> 1u) * 4u;
         uint2 qw = (*reinterpret_cast<device const uint2*>(codes + blk32 * 4u + (j4 & 1u) * 2u) >> sh) & 0x0F0F0F0Fu;
         uint dst = dst_row + j4 * 4u;
         if (FMT == 19u) {
+            half hd = half(d);
             sh_a[dst + 0u] = half2(iq4_lut[qw.x & 15u] * d,         iq4_lut[(qw.x >> 8u) & 15u] * d);
             sh_a[dst + 1u] = half2(iq4_lut[(qw.x >> 16u) & 15u] * d, iq4_lut[(qw.x >> 24u) & 15u] * d);
             sh_a[dst + 2u] = half2(iq4_lut[qw.y & 15u] * d,         iq4_lut[(qw.y >> 8u) & 15u] * d);
             sh_a[dst + 3u] = half2(iq4_lut[(qw.y >> 16u) & 15u] * d, iq4_lut[(qw.y >> 24u) & 15u] * d);
+            (void)hd;
         } else {
             uint e0 = j4 * 8u;
             uint hbyte = (qh >> e0) & 0xFFu;
-            uchar4 u0 = as_type<uchar4>(qw.x), u1 = as_type<uchar4>(qw.y);
-            float f0 = float(uint(u0.x) | (((hbyte >> 0u) & 1u) << 4u));
-            float f1 = float(uint(u0.y) | (((hbyte >> 1u) & 1u) << 4u));
-            float f2 = float(uint(u0.z) | (((hbyte >> 2u) & 1u) << 4u));
-            float f3 = float(uint(u0.w) | (((hbyte >> 3u) & 1u) << 4u));
-            float f4 = float(uint(u1.x) | (((hbyte >> 4u) & 1u) << 4u));
-            float f5 = float(uint(u1.y) | (((hbyte >> 5u) & 1u) << 4u));
-            float f6 = float(uint(u1.z) | (((hbyte >> 6u) & 1u) << 4u));
-            float f7 = float(uint(u1.w) | (((hbyte >> 7u) & 1u) << 4u));
-            sh_a[dst + 0u] = half2(fma(f0, d, m_val), fma(f1, d, m_val));
-            sh_a[dst + 1u] = half2(fma(f2, d, m_val), fma(f3, d, m_val));
-            sh_a[dst + 2u] = half2(fma(f4, d, m_val), fma(f5, d, m_val));
-            sh_a[dst + 3u] = half2(fma(f6, d, m_val), fma(f7, d, m_val));
+            uint h0 = ((hbyte & 0xFu) * 0x02040810u) & 0x10101010u;
+            uint h1 = ((hbyte >> 4u)  * 0x02040810u) & 0x10101010u;
+            uchar4 u0 = as_type<uchar4>(qw.x | h0), u1 = as_type<uchar4>(qw.y | h1);
+            half2 hd2 = half2(half(d));
+            half2 hm2 = half2(half(m_val));
+            sh_a[dst + 0u] = fma(half2(half(u0.x), half(u0.y)), hd2, hm2);
+            sh_a[dst + 1u] = fma(half2(half(u0.z), half(u0.w)), hd2, hm2);
+            sh_a[dst + 2u] = fma(half2(half(u1.x), half(u1.y)), hd2, hm2);
+            sh_a[dst + 3u] = fma(half2(half(u1.z), half(u1.w)), hd2, hm2);
         }
 #elif SPEC_1 == 20u || SPEC_1 == 21u
         // FMT == 20 (BF16), 21 (F16): works for ANY K % 32 == 0!
@@ -481,14 +490,12 @@ inline void load_w32(
 
 inline void load_x32(
     uint tid,
-    uint start_idx,
     uint cnt,
     uint cnt_pad8,
     uint k0,
     uint K,
-    uint k_exp,
     device const uint* xu,
-    threadgroup const uint* sh_tok_or_slot,
+    threadgroup const uint* sh_row_idx,
     threadgroup const float* sh_inv_xsc,
     threadgroup half2* sh_b
 ) {
@@ -502,7 +509,7 @@ inline void load_x32(
             sh_b[dst + lane16] = half2(0.0h);
             continue;
         }
-        uint row_idx = (MODE == 0u) ? (sh_tok_or_slot[n_loc] / k_exp) : (start_idx + n_loc);
+        uint row_idx = sh_row_idx[n_loc];
         uint base_u = (row_idx * K + k0) >> 1u;
         uint u = xu[base_u + lane16];
         if (FMT == 3u && MODE == 1u) {
@@ -534,12 +541,25 @@ kernel void main0(
     uint tile_id = tgid.y;
     if (tile_id >= ttab[0]) { return; }
 
+#if SPEC_1 == 0u || SPEC_1 == 19u
     threadgroup float iq4_lut[16];
+#else
+    threadgroup float iq4_lut[1];
+#endif
     threadgroup half2 sh_a[BM * STRIDE2];
     threadgroup half2 sh_b[BN * STRIDE2];
+#if SPEC_1 <= 2u || SPEC_1 == 6u || SPEC_1 == 9u || SPEC_1 == 11u || SPEC_1 == 12u
     threadgroup uint  sh_p[BM * 4u];
+#else
+    threadgroup uint  sh_p[1];
+#endif
+#if SPEC_1 == 9u || SPEC_1 == 11u || SPEC_1 == 12u
     threadgroup uchar sh_ksigns[128];
+#else
+    threadgroup uchar sh_ksigns[1];
+#endif
     threadgroup uint  sh_tok_or_slot[BN];
+    threadgroup uint  sh_row_idx[BN];
     threadgroup float sh_xsc[BN];
     threadgroup float sh_inv_xsc[BN];
 
@@ -575,7 +595,9 @@ kernel void main0(
     uint cnt = ttab[tb + 2u];
     uint cnt_pad8 = min(BN, (cnt + 7u) & ~7u);
     if (tid < BN) {
-        sh_tok_or_slot[tid] = (tid < cnt) ? sslots[start_idx + tid] : 0u;
+        uint slot_v = (tid < cnt) ? sslots[start_idx + tid] : 0u;
+        sh_tok_or_slot[tid] = slot_v;
+        sh_row_idx[tid] = (tid < cnt) ? ((MODE == 0u) ? (slot_v / pc.k_exp) : (start_idx + tid)) : 0u;
         sh_xsc[tid] = 1.0f;
         sh_inv_xsc[tid] = 1.0f;
     }
@@ -624,7 +646,7 @@ kernel void main0(
         }
         uint k0 = b32 * 32u;
         load_w32(tid, eid, r_base, b32, pc.M, n_blk32, codes, params, tab, sh_p, sh_ksigns, iq4_lut, sh_a);
-        load_x32(tid, start_idx, cnt, cnt_pad8, k0, pc.K, pc.k_exp, xu, sh_tok_or_slot, sh_inv_xsc, sh_b);
+        load_x32(tid, cnt, cnt_pad8, k0, pc.K, xu, sh_row_idx, sh_inv_xsc, sh_b);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (sg_active) {

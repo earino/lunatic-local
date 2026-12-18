@@ -415,11 +415,22 @@ inline void decode_w8_sub(
     // 18=Q4_0, 19=Q4_1, 20=Q5_0, 21=Q5_1, 22=IQ4_NL (32-elem blocks)
     constexpr uint PB = (FMT == 18u || FMT == 22u) ? 2u : ((FMT == 19u) ? 4u : ((FMT == 20u) ? 6u : 8u));
     uint b32 = row * n_blk32 + blk32;
-    uint pb  = b32 * PB;
-    float d  = h16_p(params, pb);
-    float mv = (FMT == 18u) ? (-8.0f * d) : ((FMT == 20u) ? (-16.0f * d) : ((FMT == 22u) ? 0.0f : h16_p(params, pb + 2u)));
-    uint qh  = (FMT == 20u) ? (p8(params, pb+2u)|(p8(params, pb+3u)<<8u)|(p8(params, pb+4u)<<16u)|(p8(params, pb+5u)<<24u))
-             : ((FMT == 21u) ? (p8(params, pb+4u)|(p8(params, pb+5u)<<8u)|(p8(params, pb+6u)<<16u)|(p8(params, pb+7u)<<24u)) : 0u);
+    float d;
+    float mv;
+    uint qh = 0u;
+    if (FMT == 20u) {
+        device const ushort* p16 = reinterpret_cast<device const ushort*>(params) + b32 * 3u;
+        d  = float(as_type<half>(p16[0]));
+        mv = -16.0f * d;
+        qh = uint(p16[1]) | (uint(p16[2]) << 16u);
+    } else {
+        uint pb = b32 * PB;
+        d  = h16_p(params, pb);
+        mv = (FMT == 18u) ? (-8.0f * d) : ((FMT == 22u) ? 0.0f : h16_p(params, pb + 2u));
+        if (FMT == 21u) {
+            qh = p8(params, pb+4u)|(p8(params, pb+5u)<<8u)|(p8(params, pb+6u)<<16u)|(p8(params, pb+7u)<<24u);
+        }
+    }
     uint sh  = (sub >> 1u) * 4u;
     uint2 qw = (*reinterpret_cast<device const uint2*>(codes + b32 * 4u + (sub & 1u) * 2u) >> sh) & 0x0F0F0F0Fu;
     if (FMT == 22u) {
@@ -430,15 +441,13 @@ inline void decode_w8_sub(
         w3 = half2(IQ4NL_MM[(qw.y >> 16u) & 0xFu] * hd, IQ4NL_MM[(qw.y >> 24u) & 0xFu] * hd);
     } else {
         uint hb = (qh >> (sub * 8u)) & 0xFFu;
-        uchar4 u0 = as_type<uchar4>(qw.x), u1 = as_type<uchar4>(qw.y);
-        w0 = half2(fma(float(uint(u0.x) | (((hb >> 0u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u0.y) | (((hb >> 1u) & 1u) << 4u)), d, mv));
-        w1 = half2(fma(float(uint(u0.z) | (((hb >> 2u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u0.w) | (((hb >> 3u) & 1u) << 4u)), d, mv));
-        w2 = half2(fma(float(uint(u1.x) | (((hb >> 4u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u1.y) | (((hb >> 5u) & 1u) << 4u)), d, mv));
-        w3 = half2(fma(float(uint(u1.z) | (((hb >> 6u) & 1u) << 4u)), d, mv),
-                   fma(float(uint(u1.w) | (((hb >> 7u) & 1u) << 4u)), d, mv));
+        uint h0 = ((hb & 0xFu) * 0x02040810u) & 0x10101010u;
+        uint h1 = ((hb >> 4u)  * 0x02040810u) & 0x10101010u;
+        uchar4 u0 = as_type<uchar4>(qw.x | h0), u1 = as_type<uchar4>(qw.y | h1);
+        w0 = half2(fma(float(u0.x), d, mv), fma(float(u0.y), d, mv));
+        w1 = half2(fma(float(u0.z), d, mv), fma(float(u0.w), d, mv));
+        w2 = half2(fma(float(u1.x), d, mv), fma(float(u1.y), d, mv));
+        w3 = half2(fma(float(u1.z), d, mv), fma(float(u1.w), d, mv));
     }
 #else
     uint off = row * K + k0 + sub * 8u;
