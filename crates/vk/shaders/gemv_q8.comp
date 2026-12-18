@@ -94,6 +94,22 @@ void main() {
                 acc0 += float(dp4a_v4(w3, a3)) * d3 * s3;
             }
         }
+        // MTP verification: share each weight load across both activation
+        // vectors and overlap two 16-block stripes without reordering sums.
+        if (M == 2u && ONE_ROW == 0u) {
+            for (; blk + 16u < pc.n_blocks; blk += 32u) {
+                uint i = blk * 2u + sub;
+                uint j = i + pc.n_blocks * 2u;
+                ivec4 w0 = c.codes[cbase + i], w1 = c.codes[cbase + i + 32u];
+                ivec4 a0 = act.a[i], a1 = act.a[i + 32u];
+                ivec4 b0 = act.a[j], b1 = act.a[j + 32u];
+                float d0 = h16_idx(pbase + blk), d1 = h16_idx(pbase + blk + 16u);
+                acc0 += float(dp4a_v4(w0, a0)) * d0 * asc.s[blk];
+                acc0 += float(dp4a_v4(w1, a1)) * d1 * asc.s[blk + 16u];
+                acc1 += float(dp4a_v4(w0, b0)) * d0 * asc.s[pc.n_blocks + blk];
+                acc1 += float(dp4a_v4(w1, b1)) * d1 * asc.s[pc.n_blocks + blk + 16u];
+            }
+        }
         for (; blk < pc.n_blocks; blk += blk_step) {
             ivec4 wv = c.codes[cbase + blk * 2u + sub];
             float d = h16_idx(pbase + blk);

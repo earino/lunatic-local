@@ -59,11 +59,11 @@ fn asr_tiled_q41_matches_row_major() -> Result<()> {
 }
 
 #[test]
-fn cohere_bidirectional_attention_matches_cpu() -> Result<()> {
+fn wave32_bidirectional_attention_matches_cpu() -> Result<()> {
     use kernels::cohere_asr::{cohere_push, pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
     let Some(gpu) = wave32_gpu()? else { return Ok(()) };
     // Tiny clips, exact tiles, and both types of overlapping tail tile.
-    for d in [96usize, 160] {
+    for d in [64usize, 96, 160] {
         for n in [1usize, 15, 16, 17, 32, 33, 63] {
             let len = 2*n*d;
             let make = |seed: usize| -> Result<_> {
@@ -105,6 +105,48 @@ fn cohere_bidirectional_attention_matches_cpu() -> Result<()> {
                     }
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn whisper_cross_attention_matches_cpu() -> Result<()> {
+    use kernels::whisper::{pipe_whisp_op, whisp_push, WHISP_OP_DEC_CROSS_ATTN_D64};
+    let Some(gpu) = wave32_gpu()? else { return Ok(()) };
+    let upload = |data: &[u8]| -> Result<_> {
+        let b = gpu.alloc(data.len() as u64)?;
+        gpu.write_buf(&b, data)?;
+        Ok(b)
+    };
+    let q: Vec<f32> = (0..128).map(|i| (i%13) as f32 / 6.0 - 1.0).collect();
+    let qb = upload(bytemuck::cast_slice(&q))?;
+    let out = gpu.alloc(128*4)?;
+    for n in [3usize, 37, 1500] {
+        let make = |seed| (0..128*n).map(|i| {
+            f16::from_f32(((i*seed+i/7)%101usize) as f32 / 50.0 - 1.0).to_bits()
+        }).collect::<Vec<_>>();
+        let (k,v) = (make(17usize),make(43usize));
+        let kb = upload(bytemuck::cast_slice(&k))?;
+        let vb = upload(bytemuck::cast_slice(&v))?;
+        let state = upload(bytemuck::cast_slice(&[0u32,0,n as u32,0]))?;
+        let pipe = pipe_whisp_op(&gpu, WHISP_OP_DEC_CROSS_ATTN_D64, 256,
+            &qb, &kb, &vb, &state, &out, &qb, &qb)?;
+        let pc = whisp_push(128,0,0,0,0,0,0.125,0.0);
+        gpu.run_items(&[Item::Dispatch2(&pipe,&pc,2,1,false)],1)?;
+        let mut got = [0f32;128];
+        gpu.read_buf(&out,bytemuck::cast_slice_mut(&mut got))?;
+        for h in 0..2 {
+            let mut sum = [0f32;64];
+            let mut z = 0.0;
+            for t in 0..n {
+                let base = (h*n+t)*64;
+                let s: f32 = (0..64).map(|i| q[h*64+i]*f16::from_bits(k[base+i]).to_f32()).sum();
+                let w = (s*0.125).exp();
+                z += w;
+                for i in 0..64 { sum[i] += w*f16::from_bits(v[base+i]).to_f32(); }
+            }
+            for i in 0..64 { assert!((got[h*64+i]-sum[i]/z).abs() < 1e-5); }
         }
     }
     Ok(())

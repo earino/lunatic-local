@@ -1,12 +1,12 @@
-//! Native Apple Silicon Metal 4 benchmark & transcription runner for OpenAI Whisper (Large v3 & Large v3 Turbo).
+//! RDNA Vulkan and Apple Silicon Metal benchmark & transcription runner for OpenAI Whisper (Large v3 & Large v3 Turbo).
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(feature = "vulkan"))]
 fn main() {
-    eprintln!("perf_whisper currently targets Apple Silicon Metal (macOS)");
+    eprintln!("perf_whisper requires Vulkan or Metal");
     std::process::exit(1);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(feature = "vulkan")]
 fn main() -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use model::cohere_asr::CohereQuant;

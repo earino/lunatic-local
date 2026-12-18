@@ -7,7 +7,7 @@ use std::path::Path;
 pub enum Model {
     Cohere(CohereQuant),
     Nemotron(WeightFmt),
-    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    #[cfg(feature = "vulkan")]
     Whisper(CohereQuant),
 }
 
@@ -21,7 +21,7 @@ pub enum Engine {
     Cohere(model::cohere_asr_gpu::CohereAsrGpu, vk::Gpu),
     #[cfg(feature = "vulkan")]
     Nemotron(model::nemotron_asr_gpu::NemotronAsrGpu, vk::Gpu),
-    #[cfg(all(feature = "vulkan", target_os = "macos"))]
+    #[cfg(feature = "vulkan")]
     Whisper(model::whisper_gpu::WhisperGpu, vk::Gpu),
 }
 
@@ -32,12 +32,12 @@ impl Engine {
             || device.is_some()
             || cuda::runtime::Device::count().unwrap_or(0) > 0
         {
-            return Ok(match model {
-                Model::Cohere(q) => Self::CohereCuda(cuda::CohereAsrCuda::load(dir, q, device)?),
-                Model::Nemotron(q) => {
-                    Self::NemotronCuda(cuda::NemotronAsrCuda::load(dir, q, device)?)
-                }
-            });
+            match model {
+                Model::Cohere(q) => return Ok(Self::CohereCuda(cuda::CohereAsrCuda::load(dir, q, device)?)),
+                Model::Nemotron(q) => return Ok(Self::NemotronCuda(cuda::NemotronAsrCuda::load(dir, q, device)?)),
+                #[cfg(feature = "vulkan")]
+                Model::Whisper(_) => {} // Vulkan / Metal only
+            }
         }
         #[cfg(feature = "vulkan")]
         {
@@ -52,7 +52,6 @@ impl Engine {
                     model::nemotron_asr_gpu::NemotronAsrGpu::load(&gpu, dir, q)?,
                     gpu,
                 ),
-                #[cfg(target_os = "macos")]
                 Model::Whisper(q) => Self::Whisper(
                     model::whisper_gpu::WhisperGpu::load(&gpu, dir, q)?,
                     gpu,
@@ -79,7 +78,7 @@ impl Engine {
             Self::Cohere(e, gpu) => e.transcribe(gpu, pcm, lang, mode, true, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::Nemotron(e, gpu) => e.transcribe(gpu, pcm, lang),
-            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            #[cfg(feature = "vulkan")]
             Self::Whisper(e, gpu) => e.transcribe(gpu, pcm, lang, "transcribe", max_tokens),
         }
     }

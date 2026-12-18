@@ -57,7 +57,7 @@ pub mod sample;
 #[cfg(feature = "vulkan")]
 pub mod vision;
 pub mod whisper;
-#[cfg(all(feature = "vulkan", target_os = "macos"))]
+#[cfg(feature = "vulkan")]
 pub mod whisper_gpu;
 
 pub use blocks::{validate, BlockKind, Inventory};

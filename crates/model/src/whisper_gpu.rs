@@ -1,6 +1,6 @@
-//! Native Apple Silicon Metal 4 inference engine for OpenAI Whisper (`whisper`: Large v3 & Large v3 Turbo).
+//! Native RDNA Wave32 Vulkan and Apple Silicon Metal inference engine for OpenAI Whisper (`whisper`: Large v3 & Large v3 Turbo).
 //!
-//! - Reuses `qwen4_mm.metal` (`simdgroup_matrix` on M1–M4, Metal 4 NAX `matmul2d` on M5+) for all
+//! - Reuses `qwen4_mm` (WMMA on RDNA, simdgroup_matrix or NAX on Metal) for all
 //!   conv1/conv2 im2col projections, 32L encoder layers, and cross-attention K/V precomputation.
 //! - Uses `WHISP_OP_ENC_ATTN_D64` (15.3 KiB SLM `simdgroup_matrix` FlashAttention-2 for `head_dim=64`).
 //! - Runs batched `K=4` greedy autoregressive decode + single-submission 4-token prompt prefill.
@@ -27,6 +27,9 @@ use crate::whisper::{
 };
 
 const DEC_BATCH_K: usize = 4;
+const MM_TILE: u32 = if cfg!(target_os = "macos") { 64 } else { 128 };
+const ATTN_WG: u32 = if cfg!(target_os = "macos") { 256 } else { 64 };
+const ATTN_ROWS: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
 const PROMPT_LEN_FIXED: usize = 4;
 
 #[repr(C)]
@@ -269,7 +272,18 @@ fn concat_f32(st: &Safetensors, names: &[String]) -> Result<Vec<f32>> {
 impl WhisperGpu {
     pub fn load(gpu: &Gpu, dir: &Path, quant: CohereQuant) -> Result<Self> {
         let t0 = Instant::now();
+        #[cfg(not(target_os = "macos"))]
+        crate::cohere_asr_gpu::check_asr_device(gpu)?;
         let cfg = WhisperConfig::from_dir(dir)?;
+        anyhow::ensure!(cfg.head_dim == 64 && cfg.dec_heads * 64 == cfg.d_model
+            && cfg.enc_layers > 0 && cfg.dec_layers > 0
+            && cfg.enc_ffn_dim > 0 && cfg.enc_ffn_dim % 32 == 0
+            && cfg.dec_ffn_dim > 0 && cfg.dec_ffn_dim % 32 == 0
+            && cfg.num_mel_bins > 0 && (cfg!(target_os = "macos") || cfg.num_mel_bins % 32 == 0)
+            && cfg.max_source_positions == WHISPER_CHUNK_FRAMES / 2
+            && cfg.max_target_positions >= PROMPT_LEN_FIXED
+            && (cfg.max_target_positions - PROMPT_LEN_FIXED) % DEC_BATCH_K == 0,
+            "unsupported Whisper attention or position dimensions");
         let tok = WhisperTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
         let mel = WhisperMelFrontend::new(cfg.num_mel_bins);
@@ -632,7 +646,7 @@ impl WhisperGpu {
         let d = &self.keep[self.i_dummy];
         let mut enc_meta: Vec<(usize, Vec<u8>, u32, u32, u32, bool)> = Vec::new();
 
-        let (bm, bn) = (64u32, 64u32);
+        let (bm, bn) = (MM_TILE, MM_TILE);
         let push_mm = |ps: &mut Vec<Pipe>,
                        meta: &mut Vec<(usize, Vec<u8>, u32, u32, u32, bool)>,
                        w: &EncW,
@@ -671,7 +685,7 @@ impl WhisperGpu {
         enc_meta.push((p_c2p, whisp_push(d32, 0, 0, 0, 0, 0, 0.0, 0.0), d32.div_ceil(256), t_enc32, 1, true));
 
         let p_enc_attn = push_p(&mut lp, pipe_whisp_op(
-            gpu, WHISP_OP_ENC_ATTN_D64, 256,
+            gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG,
             &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], &self.keep[self.i_enc_attn_o], d, d, d,
         )?);
 
@@ -690,7 +704,7 @@ impl WhisperGpu {
                 &self.keep[self.i_enc_big1], &self.keep[el.q_b], &self.keep[el.v_b], &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], d,
             )?);
             enc_meta.push((p_qkv, whisp_push(t_enc32, n_h, dh, 0, 0, 0, 0.0, 0.0), t_enc32, 1, 1, true));
-            enc_meta.push((p_enc_attn, whisp_push(t_enc32, n_h, 0, 0, 0, 0, attn_scale, 0.0), t_enc32.div_ceil(64), n_h, 1, true));
+            enc_meta.push((p_enc_attn, whisp_push(t_enc32, n_h, 0, 0, 0, 0, attn_scale, 0.0), t_enc32.div_ceil(ATTN_ROWS), n_h, 1, true));
             push_mm(&mut lp, &mut enc_meta, &el.o_proj, self.i_enc_attn_o, self.i_enc_big2, t_enc32)?;
 
             let p_ln2 = push_p(&mut lp, pipe_whisp_op(
@@ -870,17 +884,17 @@ impl WhisperGpu {
             Ok(t0.elapsed().as_secs_f64() * 1e3 / 5.0)
         };
         let time_mm = |w: &EncW, xb: usize, yb: usize| -> Result<f64> {
-            let p = pipe_q4_mm_acc(gpu, w.fmt, true, 1, 64, 64, false, &self.keep[w.ci], &self.keep[w.pi], &self.keep[xb], &self.keep[yb], d, d)?;
+            let p = pipe_q4_mm_acc(gpu, w.fmt, true, 1, MM_TILE, MM_TILE, false, &self.keep[w.ci], &self.keep[w.pi], &self.keep[xb], &self.keep[yb], d, d)?;
             let pc_s = PcQ4Mm { m: w.rows, n: t32, k: w.k, split_k: 1, hc: 1 };
-            time_op(&p, bytemuck::bytes_of(&pc_s), w.rows.div_ceil(64), t32.div_ceil(64))
+            time_op(&p, bytemuck::bytes_of(&pc_s), w.rows.div_ceil(MM_TILE), t32.div_ceil(MM_TILE))
         };
 
         let t_qkv = time_mm(&el.qkv, self.i_enc_norm, self.i_enc_big1)?;
         let t_o = time_mm(&el.o_proj, self.i_enc_attn_o, self.i_enc_big2)?;
         let t_fc1 = time_mm(&el.fc1, self.i_enc_norm, self.i_enc_big1)?;
         let t_fc2 = time_mm(&el.fc2, self.i_enc_big1, self.i_enc_big2)?;
-        let p_att = pipe_whisp_op(gpu, WHISP_OP_ENC_ATTN_D64, 256, &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], &self.keep[self.i_enc_attn_o], d, d, d)?;
-        let t_att = time_op(&p_att, &whisp_push(t32, n_h, 0, 0, 0, 0, 1.0 / (dh as f32).sqrt(), 0.0), t32.div_ceil(64), n_h)?;
+        let p_att = pipe_whisp_op(gpu, WHISP_OP_ENC_ATTN_D64, ATTN_WG, &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], &self.keep[self.i_enc_attn_o], d, d, d)?;
+        let t_att = time_op(&p_att, &whisp_push(t32, n_h, 0, 0, 0, 0, 1.0 / (dh as f32).sqrt(), 0.0), t32.div_ceil(ATTN_ROWS), n_h)?;
         let p_sp = pipe_whisp_op(gpu, WHISP_OP_ENC_QKV_BIAS_SPLIT, 256, &self.keep[self.i_enc_big1], &self.keep[el.q_b], &self.keep[el.v_b], &self.keep[self.i_enc_q], &self.keep[self.i_enc_k], &self.keep[self.i_enc_v], d)?;
         let t_sp = time_op(&p_sp, &whisp_push(t32, n_h, dh, 0, 0, 0, 0.0, 0.0), t32, 1)?;
         let p_ln = pipe_whisp_op(gpu, WHISP_OP_ENC_LAYERNORM_F16, 256, &self.keep[self.i_enc_h], &self.keep[el.ln2_w], &self.keep[el.ln2_b], &self.keep[self.i_enc_norm], &self.keep[self.i_enc_big2], &self.keep[el.o_b], d)?;

@@ -1,4 +1,4 @@
-//! Native Apple Silicon Metal kernel descriptors for OpenAI Whisper (Large v3 & Large v3 Turbo).
+//! Native Wave32 Vulkan and Apple Silicon Metal kernel descriptors for OpenAI Whisper (Large v3 & Large v3 Turbo).
 
 use anyhow::Result;
 use vk::{Buf, Gpu, Pipe};
@@ -56,12 +56,33 @@ pub fn pipe_whisp_op(
     b5: &Buf,
     b6: &Buf,
 ) -> Result<Pipe> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        use crate::cohere_asr::*;
+        // The same packed weights and bindings are used by both decoders.
+        // Whisper additionally passes a bias flag in a2 for these projections.
+        let shared = match op {
+            WHISP_OP_ENC_ATTN_D64 => Some(COHERE_OP_ENC_ATTN),
+            WHISP_OP_DEC_F16_GEMV_BIAS => Some(COHERE_OP_DEC_F16_GEMV),
+            WHISP_OP_DEC_BF16_GEMV_BIAS => Some(COHERE_OP_DEC_BF16_GEMV),
+            WHISP_OP_DEC_Q4_0_GEMV_BIAS => Some(COHERE_OP_DEC_Q4_GEMV),
+            WHISP_OP_DEC_Q4_1_GEMV_BIAS => Some(COHERE_OP_DEC_Q4_1_GEMV),
+            WHISP_OP_DEC_Q5_0_GEMV_BIAS => Some(COHERE_OP_DEC_Q5_0_GEMV),
+            _ => None,
+        };
+        if let Some(id) = shared {
+            return pipe_cohere_op_spec(gpu, id, 64, wg, b0, b1, b2, b3, b4, b5, b6);
+        }
+    }
     gpu.new_pipe_sg(
         WHISPER_OPS_SPV,
         &[b0, b1, b2, b3, b4, b5, b6],
         std::mem::size_of::<PcWhisper>() as u32,
         wg,
+        #[cfg(target_os = "macos")]
         &[(0, op)],
+        #[cfg(not(target_os = "macos"))]
+        &[(0, op), (2, wg)],
         32,
     )
 }

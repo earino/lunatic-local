@@ -27,7 +27,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops"]) {
+    for shader in OWNED.iter().copied().chain(["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -49,13 +49,24 @@ fn main() {
         std::fs::copy(format!("{out}/{shader}.spv"), format!("{out}/{shader}_sc.spv"))
             .unwrap_or_else(|e| panic!("copy {shader}.spv -> {shader}_sc.spv: {e}"));
     }
-    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm, qwen4_moe_mm & nemotron_h_moe_mm!
-    for shader in ["qwen4_mm", "qwen4_moe_mm", "nemotron_h_moe_mm"] {
+    // Compile AMD RDNA 3 / 3.5 Wave32 (16x16x16 WMMA) variants of qwen4_mm, qwen4_moe_mm, nemotron_h_moe_mm & QSA!
+    for (shader, variant, flags) in [
+        ("qwen4_mm", "wmma", &["-DRDNA3_WMMA=1"][..]),
+        ("qwen4_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("nemotron_h_moe_mm", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_idx", "wmma", &["-DRDNA3_WMMA=1"]),
+        ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
+        ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
+        ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
+    ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
             .args([
-                "--target-env=vulkan1.3", "-O", "-DRDNA3_WMMA=1",
-                "-o", &format!("{out}/{shader}_wmma.spv"),
+                "--target-env=vulkan1.3", "-O",
+            ])
+            .args(flags)
+            .args([
+                "-o", &format!("{out}/{shader}_{variant}.spv"),
                 &tmp,
             ])
             .status()

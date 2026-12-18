@@ -62,7 +62,7 @@ pub fn pipe_cohere_op_spec(
 ) -> Result<Pipe> {
     #[cfg(not(target_os = "macos"))]
     if op == COHERE_OP_ENC_ATTN {
-        anyhow::ensure!(wg == 64 && matches!(spec1, 96 | 160), "Cohere WMMA attention requires two Wave32 subgroups and head dimension 96 or 160");
+        anyhow::ensure!(wg == 64 && matches!(spec1, 64 | 96 | 160), "WMMA attention requires two Wave32 subgroups and head dimension 64, 96 or 160");
     }
     gpu.new_pipe_sg(
         COHERE_ASR_OPS_SPV,

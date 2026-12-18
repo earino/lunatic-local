@@ -914,20 +914,30 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Qwen35Metal(Box::new(qm)), stops)
-            } else if arch == "qwen35moe" || (arch == "qwen35" && gpu.coopmat.supported && gpu.coopmat.f16_m == 8) {
+            } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode
-                // (while still getting full XMX CoopMat prefill + prefix cache!). Explicit `--n-draft N` always overrides.
+                // Explicit --draft selects the Wave32 block drafter instead of embedded MTP.
+                let df = draft_path.filter(|_| gpu.coopmat.f16_m == 16 && n_draft > 0);
                 let dense_iq4xs = !cfg.is_moe()
                     && sc.tensor("blk.0.ffn_gate.weight").is_some_and(|e| e.canonical.name().starts_with("IQ"));
                 let eff_nd = if n_draft == usize::MAX {
-                    if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
+                    if df.is_some() {
+                        // Amortize the large dense target sweep over a full draft block.
+                        if cfg.n_embd >= 4096 { 15 } else { 7 }
+                    } else if cfg.has_mtp_block() && !dense_iq4xs { 1 } else { 0 }
                 } else {
                     n_draft
                 };
-                let load_mtp = eff_nd > 0 && cfg.has_mtp_block();
+                let load_mtp = df.is_none() && eff_nd > 0 && cfg.has_mtp_block();
                 let batch_m = if load_mtp { eff_nd + 1 } else { 1 };
-                let q35 = model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?;
+                let q35 = if let Some(path) = df {
+                    let model = model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path)?;
+                    eprintln!("lunatic-local: loaded Wave32 DFlash {}", path.display());
+                    model
+                } else {
+                    model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?
+                };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
                     if v.len() == 1 {
@@ -1118,7 +1128,7 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen(_, _) => true,
                 ModelGraph::Qwen35Metal(qm) => qm.has_dflash(),
-                ModelGraph::Qwen35(q35, nd) => q35.has_mtp && *nd > 0,
+                ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
@@ -1591,7 +1601,7 @@ impl Engine {
                         }
                         ModelGraph::Qwen35(q35, nd) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && !q35.has_dflash() && model::suffix::suffix_enabled() {
                                 q35.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     q35.set_shadow_views(shadow_views.to_vec());
@@ -1605,14 +1615,24 @@ impl Engine {
                                     }
                                 }
                             }
-                            let use_mtp = greedy && q35.has_mtp && *nd > 0;
-                            let prefix = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
-                            cached = prefix;
-                            let suffix = &ids[prefix..];
-                            if use_mtp {
-                                let _ = q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                            let sample_draft = std::env::var("LUNATIC_SPEC_SAMPLE").as_deref() == Ok("1");
+                            if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
+                                && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
+                                && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
+                                q35.generate_adaptive(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                cached = q35.last_prefix_hit;
+                            } else if q35.has_dflash() && (greedy || sample_draft) {
+                                q35.generate_dflash(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                cached = q35.last_prefix_hit;
                             } else {
-                                let _ = q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                let use_mtp = greedy && q35.has_mtp && *nd > 0;
+                                cached = q35.restore_prefix_or_reset(gpu, ids, use_mtp)?;
+                                let suffix = &ids[cached..];
+                                if use_mtp {
+                                    q35.generate_stream_mtp(gpu, suffix, max_new, *nd, &mut s)?;
+                                } else {
+                                    q35.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                                }
                             }
                         }
                         ModelGraph::Qwen4(q4, nd) => {
@@ -1851,6 +1871,18 @@ pub fn run_generation(
         }
         tx.send(t).is_ok()
     })
+}
+
+/// A lost GPU device cannot recover: without this, every later request returns an
+/// empty 200 while `/health` still reports ok, so no supervisor ever restarts us.
+fn exit_if_device_lost(e: &anyhow::Error) {
+    #[cfg(feature = "vulkan")]
+    if ::vk::is_device_lost(e) {
+        eprintln!("lunatic: Vulkan device lost; exiting so a supervisor can restart the server");
+        std::process::exit(70);
+    }
+    #[cfg(not(feature = "vulkan"))]
+    let _ = e;
 }
 
 pub struct QueuedGenReq {
@@ -2130,6 +2162,7 @@ pub fn drain_generation_queue(
                 if let Err(e) = res {
                     if !gone {
                         eprintln!("multimodal chat error: {e:#}");
+                        exit_if_device_lost(&e);
                     }
                 }
                 continue;
@@ -2158,6 +2191,10 @@ pub fn drain_generation_queue(
             );
             let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            if let Err(ref e) = res {
+                eprintln!("lunatic: generation failed: {e:#}");
+                exit_if_device_lost(e);
+            }
             eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis(), gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {

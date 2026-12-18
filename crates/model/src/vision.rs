@@ -1,4 +1,4 @@
-//! Vulkan XMX Cooperative Matrix Vision Encoder (`mmproj-F16.gguf` / `BF16` / `F32`)
+//! Vulkan WMMA / XMX Cooperative Matrix Vision Encoder (`mmproj-F16.gguf` / `BF16` / `F32`)
 //! supporting:
 //! - `qwen3vl_merger` (Qwen4-35B-A3B, Qwen3.8-27B): 27-layer ViT (`1152`, 16H×72D, Vision 2D M-RoPE, 2×2 merger)
 //! - `inkling2v` (Inkling-2-Mini): 23-layer ViT (`1024`, 16H×64D, CLS + LayerScale + 2D RoPE + 2×2 patch merge)
@@ -56,6 +56,7 @@ impl VisionConfig {
         let n_layer = g.meta.get_u32("clip.vision.block_count").context("missing block_count")? as usize;
         let n_embd = g.meta.get_u32("clip.vision.embedding_length").context("missing embedding_length")? as usize;
         let n_head = g.meta.get_u32("clip.vision.attention.head_count").context("missing head_count")? as usize;
+        anyhow::ensure!(n_head > 0 && n_embd % n_head == 0, "invalid vision head geometry");
         let d_head = n_embd / n_head;
         let n_ff = g.meta.get_u32("clip.vision.feed_forward_length").context("missing feed_forward_length")? as usize;
         let n_ff_pad = n_ff.next_multiple_of(32);
@@ -235,13 +236,19 @@ pub struct VisionEncoder {
 impl VisionEncoder {
     pub fn open(mmproj_path: &Path, gpu: &Gpu) -> Result<Self> {
         if !gpu.coopmat.supported {
-            bail!("VisionEncoder requires VK_KHR_cooperative_matrix (Intel Xe2/Xe3 XMX)");
+            bail!("VisionEncoder requires cooperative matrices (AMD WMMA or Intel XMX)");
         }
         let g = Gguf::open(mmproj_path).with_context(|| format!("open mmproj {}", mmproj_path.display()))?;
         let cfg = VisionConfig::from_gguf(&g)?;
         let e = cfg.n_embd;
         let nh = cfg.n_head;
         let dh = cfg.d_head;
+        #[cfg(not(target_os = "macos"))]
+        if use_vit_wmma(gpu) {
+            crate::cohere_asr_gpu::check_asr_device(gpu)?;
+            anyhow::ensure!((64..=96).contains(&dh) && dh % 4 == 0 && e == nh*dh,
+                "unsupported Wave32 vision head layout: {nh} heads of width {dh}");
+        }
         let ff_pad = cfg.n_ff_pad;
         let m_dim = e * cfg.n_merge * cfg.n_merge;
         let max_pos = match cfg.arch {
@@ -324,9 +331,10 @@ impl VisionEncoder {
         let i_xn_f16 = alloc(&mut keep, (max_pos * e.max(k_patch_pad)).max(max_merged * m_dim) * 2)?;
         // Unioned big f32 scratch: fused QKV [max_pos, 3*E] OR ffn_up [max_pos, ff_pad] OR mm_hid [max_merged, m_dim]
         let i_big = alloc(&mut keep, (max_pos * (3 * e).max(ff_pad)).max(max_merged * m_dim) * 4)?;
-        let i_q = alloc(&mut keep, nh * max_pos * dh * 4)?;
-        let i_k = alloc(&mut keep, nh * max_pos * dh * 4)?;
-        let i_v = alloc(&mut keep, nh * max_pos * dh * 4)?;
+        let head_bytes = if use_vit_wmma(gpu) { dh.next_multiple_of(32)*2 } else { dh*4 };
+        let i_q = alloc(&mut keep, nh * max_pos * head_bytes)?;
+        let i_k = alloc(&mut keep, nh * max_pos * head_bytes)?;
+        let i_v = alloc(&mut keep, nh * max_pos * head_bytes)?;
         // Unioned mid f16 scratch: attn_f16 [max_pos, E] OR ffn_mid_f16 [max_pos, ff_pad] OR mm_mid_f16 [max_merged, m_dim]
         let i_mid_f16 = alloc(&mut keep, (max_pos * ff_pad).max(max_merged * m_dim) * 2)?;
         // Unioned sub f32 scratch: attn_out/ffn_down [max_pos, E] OR separate Q slice in inkling2v
@@ -362,7 +370,12 @@ impl VisionEncoder {
 
         let p_attn = push_p(
             &mut pipes,
-            if gpu.coopmat.supported {
+            if use_vit_wmma(gpu) {
+                use kernels::cohere_asr::{pipe_cohere_op_spec, COHERE_OP_ENC_ATTN};
+                let dummy = &keep[i_dummy];
+                pipe_cohere_op_spec(gpu, COHERE_OP_ENC_ATTN, dh.next_multiple_of(32) as u32, 64,
+                    &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], dummy, dummy, dummy)?
+            } else if gpu.coopmat.supported {
                 pipe_vit_fa_xmx(gpu, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16])?
             } else {
                 pipe_vit_op(gpu, VIT_OP_ATTN_BIDIR_F16, &keep[i_q], &keep[i_k], &keep[i_v], &keep[i_mid_f16], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy], &keep[i_dummy])?
@@ -582,8 +595,13 @@ impl VisionEncoder {
                 }
             }
             add2(&mut pushes, &mut meta, lyr.p_rope, q4_op_push(VIT_OP_BIAS_ROPE_QKV, n32, nh, dh, e, u32::from(is_inkling), self.cfg.rope_base, 0.0), nh, n32, true);
-            let attn_gx = if gpu.coopmat.supported { n32.div_ceil(64) } else { n32.div_ceil(8) };
-            add2(&mut pushes, &mut meta, self.p_attn, q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, 0, 0, attn_scale, 0.0), attn_gx, nh, true);
+            let (attn_pc, rows) = if use_vit_wmma(gpu) {
+                (kernels::cohere_asr::cohere_push(n32, nh, dh, 0, 0, 0, attn_scale, 0.0), 32)
+            } else {
+                (q4_op_push(VIT_OP_ATTN_BIDIR_F16, n32, nh, dh, 0, 0, attn_scale, 0.0),
+                    if gpu.coopmat.supported { 64 } else { 8 })
+            };
+            add2(&mut pushes, &mut meta, self.p_attn, attn_pc, n32.div_ceil(rows), nh, true);
             add_mm(&mut pushes, &mut meta, lyr.pi_o, e, n32, e, true);
             add2(&mut pushes, &mut meta, lyr.p_post_attn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls1), 1, 0, eps, 0.0), 1, n32, true);
             add_mm(&mut pushes, &mut meta, lyr.pi_up, ff_pad, n32, e, true);

@@ -517,20 +517,8 @@ impl DenseW {
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
                 let p = if m == 1 {
-                    let (fmt, cb, pb) = match self.canon {
-                        Canonical::Q2K => (2, 64, 20),
-                        Canonical::Q3K => (3, 96, 14),
-                        Canonical::Q4K => (5, 128, 16),
-                        Canonical::Q5K => (6, 160, 16),
-                        _ => (7, 192, 18),
-                    };
-                    gpu.new_pipe(
-                        kernels::KQ_SPV,
-                        &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
-                        8,
-                        256,
-                        &[(0, fmt), (1, cb), (2, pb)],
-                    )?
+                    kernels::inkling::pipe_kq_single(gpu, self.canon, self.k,
+                        [&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]])?
                 } else {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };

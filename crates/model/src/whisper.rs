@@ -47,7 +47,7 @@ impl WhisperConfig {
         let enc_heads = u("encoder_attention_heads", 20);
         let dec_heads = u("decoder_attention_heads", enc_heads);
         anyhow::ensure!(
-            enc_heads == dec_heads && d_model % enc_heads == 0,
+            enc_heads != 0 && enc_heads == dec_heads && d_model % enc_heads == 0,
             "unsupported Whisper head geometry: d_model={d_model}, enc_heads={enc_heads}, dec_heads={dec_heads}"
         );
         Ok(Self {
