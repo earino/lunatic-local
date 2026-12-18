@@ -331,3 +331,100 @@ fn gemv_id_misc_all_formats_match_cpu_ref() {
         panic!("gemv_id_misc parity failures:\n{}", failures.join("\n"));
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gemv_id_misc_two_rows_odd_rows_and_m2_match_cpu_ref() {
+    let Some(gpu) = try_vk_gpu() else { return };
+    let btab = buf_u32(&gpu, &kernels::tables_u32());
+    let rows = 513usize;
+    let n_exp = 3usize;
+    for (fmt_id, canon) in [
+        (MISC_Q5_0, Canonical::Q5_0),
+        (MISC_Q8_0, Canonical::Q8),
+        (MISC_Q4_0, Canonical::Q4_0),
+    ] {
+        for k in [512usize, 2688usize] {
+            let be = canon.block_elems() as usize;
+            let bb = canon.block_bytes() as usize;
+            let nb = k / be;
+            let mut raw = det_bytes(n_exp * rows * nb * bb, 0xBEEF + fmt_id as u64 * 31 + k as u64);
+            sanitize_halves(&mut raw);
+            let (codes, params) = split_streams(canon, &raw);
+
+            let cpb: usize = segments(canon).iter().filter(|(s, _, _)| *s == STREAM_CODES).map(|(_, _, l)| *l as usize).sum();
+            let ppb: usize = segments(canon).iter().filter(|(s, _, _)| *s == STREAM_PARAMS).map(|(_, _, l)| *l as usize).sum();
+            let exp_c = rows * nb * cpb;
+            let exp_p = rows * nb * ppb;
+
+            let bc = gpu.alloc(codes.len().next_multiple_of(4) as u64).unwrap();
+            let mut cpad = codes.clone();
+            cpad.resize(codes.len().next_multiple_of(4), 0);
+            gpu.write_buf(&bc, &cpad).unwrap();
+            let bp = gpu.alloc(params.len().next_multiple_of(4) as u64).unwrap();
+            let mut ppad = params.clone();
+            ppad.resize(params.len().next_multiple_of(4), 0);
+            gpu.write_buf(&bp, &ppad).unwrap();
+
+            // M=1 check (apply_rw=1, 2 expert slots)
+            {
+                let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.07).sin()).collect();
+                let (q8, sa) = pack_q8(&x);
+                let ids = [2u32, 0u32];
+                let rw = [1.5f32, 0.75];
+                let bq = buf_u32(&gpu, bytemuck::cast_slice(&q8));
+                let bs = buf_f32(&gpu, &sa);
+                let bid = buf_u32(&gpu, &ids);
+                let brw = buf_f32(&gpu, &rw);
+                let bo = buf_f32(&gpu, &vec![f32::NAN; 2 * rows]);
+
+                let pipe = pipe_id_misc_m_tab_rows(&gpu, fmt_id, 1, true, &bc, &bp, &bq, &bs, &bid, &brw, &bo, &btab).unwrap();
+                let pc = PcIdMisc { n_rows: rows as u32, n_blocks: nb as u32, act_stride_u32: 0, sa_stride: 0, apply_rw: 1 };
+                gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16), 2, true)], 1).unwrap();
+                let got = read_f32(&gpu, &bo, 2 * rows);
+                for (slot, &eid) in ids.iter().enumerate() {
+                    let e = eid as usize;
+                    let mut want = gemv_ref(canon, &codes[e * exp_c..(e + 1) * exp_c], &params[e * exp_p..(e + 1) * exp_p], rows as u64, k as u64, &x);
+                    for v in &mut want { *v *= rw[slot]; }
+                    let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                    let worst = got[slot * rows..(slot + 1) * rows].iter().zip(&want).map(|(a, b)| (a - b).abs() / scale).fold(0.0f32, f32::max);
+                    assert!(worst < 1e-4, "M=1 two_rows {canon:?} K={k} slot={slot}: worst={worst:.3e}");
+                }
+            }
+
+            // M=2 deduplicated check (expert 2 shared by slots 0 & 1)
+            {
+                let x: Vec<f32> = (0..2 * k).map(|i| ((i as f32) * 0.05).cos()).collect();
+                let (q0, sa0) = pack_q8(&x[..k]);
+                let (q1, sa1) = pack_q8(&x[k..]);
+                let mut q_all = Vec::with_capacity(2 * q0.len());
+                q_all.extend_from_slice(&q0);
+                q_all.extend_from_slice(&q1);
+                let mut sa_all = Vec::with_capacity(2 * sa0.len());
+                sa_all.extend_from_slice(&sa0);
+                sa_all.extend_from_slice(&sa1);
+                // M=2 dedup table: ubase=1: [eid=2, cnt=2, sl0=0, sl1=1]
+                let dedup = [1u32, 2, 2, 0, 1];
+                let rw = [0.6f32, 1.2];
+                let bq = buf_u32(&gpu, bytemuck::cast_slice(&q_all));
+                let bs = buf_f32(&gpu, &sa_all);
+                let bid = buf_u32(&gpu, &dedup);
+                let brw = buf_f32(&gpu, &rw);
+                let bo = buf_f32(&gpu, &vec![f32::NAN; 2 * rows]);
+
+                let pipe = pipe_id_misc_m_tab_rows(&gpu, fmt_id, 2, true, &bc, &bp, &bq, &bs, &bid, &brw, &bo, &btab).unwrap();
+                let pc = PcIdMisc { n_rows: rows as u32, n_blocks: nb as u32, act_stride_u32: (k / 4) as u32, sa_stride: (k / 32) as u32, apply_rw: 1 };
+                gpu.run_items(&[Item::Dispatch2(&pipe, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16), 1, true)], 1).unwrap();
+                let got = read_f32(&gpu, &bo, 2 * rows);
+                for slot in 0..2usize {
+                    let e = 2usize;
+                    let mut want = gemv_ref(canon, &codes[e * exp_c..(e + 1) * exp_c], &params[e * exp_p..(e + 1) * exp_p], rows as u64, k as u64, &x[slot * k..(slot + 1) * k]);
+                    for v in &mut want { *v *= rw[slot]; }
+                    let scale = want.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                    let worst = got[slot * rows..(slot + 1) * rows].iter().zip(&want).map(|(a, b)| (a - b).abs() / scale).fold(0.0f32, f32::max);
+                    assert!(worst < 1e-4, "M=2 two_rows {canon:?} K={k} slot={slot}: worst={worst:.3e}");
+                }
+            }
+        }
+    }
+}

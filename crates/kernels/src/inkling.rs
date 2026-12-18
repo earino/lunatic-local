@@ -518,12 +518,36 @@ pub fn pipe_id_misc_m_tab(
     out: &Buf,
     tab: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab_rows(gpu, fmt, m, false, codes, params, q8, sa, ids_or_dedup, r_weight, out, tab)
+}
+
+/// Like [`pipe_id_misc_m_tab`], optionally enabling 2-row-per-simdgroup (`SPEC_4 = 1`)
+/// for supported formats (`Q5_0`, `Q8_0`, `Q4_0`) on macOS Metal (`gx = n_rows.div_ceil(16)`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_rows(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    let mut spec = vec![(0, fmt), (1, m)];
+    if cfg!(target_os = "macos") && two_rows {
+        spec.push((4, 1));
+    }
     gpu.new_pipe(
         GEMV_ID_MISC_SPV,
         &[codes, params, q8, sa, ids_or_dedup, r_weight, out, tab],
         20,
         256,
-        &[(0, fmt), (1, m)],
+        &spec,
     )
 }
 
