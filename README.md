@@ -29,7 +29,7 @@ kernels, native speculative decoding, and zero-bloat serving.
 - **Bandwidth-saturated quantized kernels & hardware matrix prefill across all 23 canonical formats:**
   - Full decode/verify and hardware matrix prefill coverage across **CUDA** (`sm_120a` + `sm_86`, `TP=1`/`TP=2`),
     **Vulkan CoopMat** (Intel XMX / AMD RDNA 3/3.5 WMMA), and **Apple Silicon Metal 4** across **all model families**
-    (`Qwen4`, `Qwen3.5/3.8` dense, `Qwen3.5/3.6` MoE, `Flint v1.1`, `Inkling-2-Mini`, `DSpark`, `DFlash`) for
+    (`Qwen4`, `Qwen3.5/3.8` dense, `Qwen3.5/3.6` MoE, `Nemotron 3/3.5` Hybrid `nemotron_h`/`nemotron_h_moe`, `Nemotron-3.5-Decision-8B`, `Flint v1.1`, `Inkling-2-Mini`, `DSpark`, `DFlash`) for
     `BF16`, `F16`, `F32`, `NVFP4`, `Q8_0`, `Q6_K`, `Q5_K`, `Q5_1`, `Q5_0`, `Q4_K`, `Q4_1`, `Q4_0`, `Q3_K`, `Q2_K`,
     `IQ4_XS`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`, and `IQ1_S` (including mixed
     per-tensor/mismatched `gate`/`up`/`down` or unquantized `BF16`/`F16`/`F32` 3D MoE experts and external
@@ -83,7 +83,7 @@ kernels, native speculative decoding, and zero-bloat serving.
   (`stream_options.include_usage`),
   `reasoning_effort` (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`), sampling
   (`temperature`, `top_p`, `top_k`, `min_p`), disconnect cancellation, and automatic architecture
-  detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `inkling2_loop`, `flint`).
+  detection (`qwen4`/`qwen4exp`, `qwen35moe`, `qwen35`, `nemotron_h`, `nemotron_h_moe`, `mistral3` decision, `inkling2_loop`, `flint`).
 - **Verified accuracy:** CPU reference oracles, GPU-vs-CPU kernel tests, exact greedy parity
   fixtures, and perplexity/logprob validation against clean upstream `llama.cpp`.
 

@@ -169,6 +169,7 @@ struct SrvCtx {
     max_model_len: u32,
     dialect: ModelDialect,
     supports_vision: bool,
+    decision_only: bool,
     is_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
@@ -180,7 +181,7 @@ struct SrvCtx {
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
+        let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
                 eng.tok.clone(),
@@ -188,6 +189,7 @@ impl SrvCtx {
                 eng.max_model_len,
                 eng.model_dialect(),
                 eng.supports_vision(),
+                eng.is_decision_only(),
                 eng.is_qwen4(),
                 eng.extra_stops.clone(),
             )
@@ -200,6 +202,7 @@ impl SrvCtx {
             max_model_len,
             dialect,
             supports_vision,
+            decision_only,
             is_qwen4,
             extra_stops,
             default_effort,
@@ -267,6 +270,21 @@ pub fn format_models_list(
     max_model_len: u32,
     supports_vision: bool,
 ) -> Value {
+    format_models_list_with_surfaces(model_name, created, max_model_len, supports_vision, false)
+}
+
+pub fn format_models_list_with_surfaces(
+    model_name: &str,
+    created: u64,
+    max_model_len: u32,
+    supports_vision: bool,
+    decision_only: bool,
+) -> Value {
+    let surfaces = if decision_only {
+        json!(["decisions", "systemone"])
+    } else {
+        json!(["chat", "decisions", "systemone"])
+    };
     json!({
         "object": "list",
         "data": [{
@@ -275,7 +293,7 @@ pub fn format_models_list(
             "created": created,
             "owned_by": "lunatic-local",
             "max_model_len": max_model_len,
-            "surfaces": ["chat", "decisions", "systemone"],
+            "surfaces": surfaces,
             "vision": supports_vision,
         }]
     })
@@ -358,11 +376,12 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
     };
     let res = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
-        ("GET", "/v1/models") => Ok(full_json(format_models_list(
+        ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
             &ctx.model_name,
             ctx.created,
             ctx.max_model_len,
             ctx.supports_vision,
+            ctx.decision_only,
         ))),
         ("POST", "/v1/completions") => completions(ctx, &body).await,
         ("POST", "/v1/chat/completions") => chat_completions(ctx, &body).await,
@@ -1065,6 +1084,12 @@ pub fn prepare_prompt(
     );
     let prompt = match dialect {
         ModelDialect::Inkling => unreachable!(),
+        ModelDialect::NemotronDecision => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "this model is a decision-only model; use /v1/decisions or /v1/systemone".into(),
+            ));
+        }
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
@@ -1755,6 +1780,12 @@ async fn drive_openai_chat_stream_inner(
 // ---- OpenAI /v1/completions ----
 
 async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -1937,6 +1968,12 @@ pub async fn collect_anthropic_text_message(
 }
 
 async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2266,6 +2303,12 @@ fn stamp_output_ids(output: &mut [Value]) {
 }
 
 async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
@@ -2624,6 +2667,12 @@ async fn messages_count_tokens(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result
 }
 
 async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Body>> {
+    if ctx.decision_only {
+        return Ok(err_resp(
+            "this model is a decision-only model; use /v1/decisions or /v1/systemone",
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),

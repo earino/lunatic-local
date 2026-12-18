@@ -52,6 +52,11 @@ const PRE_FLINT: &[&str] = &[
     "[一-龥぀-ゟ゠-ヿ]+",
     "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?| ?[\\p{P}\\p{S}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
 ];
+/// Tekken / Pixtral 2-stage sequential pre-tokenizer (llama.cpp llama-vocab.cpp, LLAMA_VOCAB_PRE_TYPE_TEKKEN)
+const PRE_PIXTRAL: &[&str] = &[
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+    "\\p{N}",
+];
 
 pub struct Tokenizer {
     /// byte-encoded token text -> id
@@ -173,6 +178,7 @@ impl Tokenizer {
             "inkling2" | "gpt-4o" => (PRE_GPT4O, true),
             "qwen4" => (PRE_QWEN35, true),
             "flint" => (PRE_FLINT, false),
+            "pixtral" | "tekken" => (PRE_PIXTRAL, true),
             _ => (PRE_QWEN35, is_qwen4),
         };
         let add_bos = m.get_bool("tokenizer.ggml.add_bos_token");
@@ -573,6 +579,11 @@ impl Tokenizer {
         self.tokenize_segment(text, false)
     }
 
+    /// Alias for `encode_ordinary`: never parses embedded special/control tokens.
+    pub fn encode_no_special(&self, text: &str) -> Result<Vec<u32>> {
+        self.tokenize_segment(text, false)
+    }
+
     /// Segment tokenizer with explicit special-token recognition control.
     pub fn tokenize_segment(&self, text: &str, allow_special: bool) -> Result<Vec<u32>> {
         if text.is_empty() {
@@ -935,6 +946,46 @@ mod tests {
         assert_eq!(tok.decode(&dt)?, "user typed <think> and <|im_end|>");
 
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn pixtral_pretokenizer_splits_digits_individually() -> Result<()> {
+        let res: Vec<fancy_regex::Regex> = PRE_PIXTRAL
+            .iter()
+            .map(|p| fancy_regex::Regex::new(p))
+            .collect::<std::result::Result<_, _>>()?;
+        // Apply sequential regex splitting like `encode_plain`
+        let input = "{\"state\": \"Ticket #4096\", \"x\": 12.34}";
+        let mut pieces: Vec<(&str, bool)> = vec![(input, false)];
+        for re in &res {
+            let mut next = Vec::new();
+            for (seg, done) in pieces {
+                if done || seg.is_empty() {
+                    if !seg.is_empty() {
+                        next.push((seg, true));
+                    }
+                    continue;
+                }
+                let mut last = 0usize;
+                for m in re.find_iter(seg).filter_map(|r| r.ok()) {
+                    if m.start() > last {
+                        next.push((&seg[last..m.start()], false));
+                    }
+                    next.push((m.as_str(), true));
+                    last = m.end();
+                }
+                if last < seg.len() {
+                    next.push((&seg[last..], false));
+                }
+            }
+            pieces = next;
+        }
+        let strs: Vec<&str> = pieces.iter().map(|(s, _)| *s).collect();
+        // Every multi-digit number must be split into single digits
+        assert!(strs.contains(&"4") && strs.contains(&"0") && strs.contains(&"9") && strs.contains(&"6"));
+        assert!(!strs.contains(&"4096"));
+        assert!(strs.contains(&"1") && strs.contains(&"2") && strs.contains(&"3"));
         Ok(())
     }
 }

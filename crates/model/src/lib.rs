@@ -30,6 +30,12 @@ pub mod inkling_gpu;
 pub mod nemotron_asr;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_asr_gpu;
+pub mod nemotron_decision;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_decision_gpu;
+pub mod nemotron_h;
+#[cfg(feature = "vulkan")]
+pub mod nemotron_h_gpu;
 pub mod nemotron_transcribe;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]

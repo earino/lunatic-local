@@ -184,6 +184,66 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     const GIB: f64 = 1_073_741_824.0;
     let embed_in_vram = limit_gib >= 40.0 && std::env::var("INK_HOST_EMBED").ok().as_deref() != Some("1");
     let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if arch == "nemotron_h" || arch == "nemotron_h_moe" {
+        let cfg = model::nemotron_h::NemotronHConfig::from_gguf(g)?;
+        let gpu_weights: u64 = g
+            .tensors
+            .iter()
+            .filter(|t| t.name != "token_embd.weight")
+            .map(|t| t.nbytes)
+            .sum();
+        let kv_slots = cfg.n_attn_layers + u32::from(cfg.has_inline_mtp);
+        let kv_bytes = f64::from(kv_slots)
+            * f64::from(ctx)
+            * 2.0
+            * f64::from(cfg.n_kv)
+            * f64::from(cfg.head_dim)
+            * 2.0;
+        // 2 live ping-pong Mamba banks + 2 prefix checkpoints + 1 batch ckpt (or 0 when n_mamba==0)
+        let n_banks = if cfg.n_mamba_layers > 0 { 5.0 } else { 0.0 };
+        let mamba_per_layer = (3.0 * f64::from(cfg.ssm_xbc_dim())
+            + f64::from(cfg.ssm_d_inner) * f64::from(cfg.ssm_d_state))
+            * 4.0;
+        let state_bytes = n_banks * f64::from(cfg.n_mamba_layers) * mamba_per_layer;
+        let weights_gib = (gpu_weights as f64 / tp_f) / GIB;
+        let kv_gib = (kv_bytes * f64::from(slots) / tp_f) / GIB;
+        let state_gib = state_bytes / GIB;
+        let fixed_gib = UBATCH_GIB + DRIVER_GIB;
+        let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib,
+            state_gib,
+            fixed_gib,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
+    if model::nemotron_decision::is_nemotron_decision_gguf(g) {
+        // Bidirectional encoder has zero autoregressive KV cache / recurrent SSM state.
+        // `token_embd.weight` is row-gathered on host and only `cfg.labels` rows of `output.weight`
+        // are retained on CPU; GPU buffers hold the transformer layers + transient batch workspace.
+        let mut gpu_weights = 0u64;
+        for t in &g.tensors {
+            if t.name == "token_embd.weight" || t.name == "output.weight" {
+                continue;
+            }
+            gpu_weights += t.nbytes;
+        }
+        let scratch_bytes = 384.0 * 1024.0 * 1024.0;
+        let weights_gib = (gpu_weights as f64 / tp_f + scratch_bytes) / GIB;
+        let total_gib = weights_gib + DRIVER_GIB;
+        return Ok(Budget {
+            weights_gib,
+            kv_gib: 0.0,
+            state_gib: 0.0,
+            fixed_gib: DRIVER_GIB,
+            total_gib,
+            limit_gib,
+            warn: total_gib > limit_gib * MARGIN,
+        });
+    }
     if arch == "qwen4exp" {
         let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
         let mut sharded_weights = 0u64;
@@ -412,4 +472,129 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         limit_gib,
         warn: total_gib > limit_gib * MARGIN,
     })
+}
+
+#[cfg(test)]
+fn write_synth_budget_gguf(
+    path: &std::path::Path,
+    kv_bytes: &[u8],
+    n_kv: u64,
+    tensors: &[(&str, &[u64])],
+) {
+    fn put_u32(v: &mut Vec<u8>, x: u32) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_u64(v: &mut Vec<u8>, x: u64) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_str(v: &mut Vec<u8>, s: &str) {
+        put_u64(v, s.len() as u64);
+        v.extend_from_slice(s.as_bytes());
+    }
+    let mut hdr = Vec::new();
+    hdr.extend_from_slice(b"GGUF");
+    put_u32(&mut hdr, 3);
+    put_u64(&mut hdr, tensors.len() as u64);
+    put_u64(&mut hdr, n_kv);
+    hdr.extend_from_slice(kv_bytes);
+
+    let mut off = 0u64;
+    let mut total_elems = 0usize;
+    for (name, dims) in tensors {
+        put_str(&mut hdr, name);
+        put_u32(&mut hdr, dims.len() as u32);
+        for &d in *dims {
+            put_u64(&mut hdr, d);
+        }
+        put_u32(&mut hdr, 0); // GGML_TYPE_F32
+        put_u64(&mut hdr, off);
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        off += (ne * 4) as u64;
+        total_elems += ne;
+    }
+    let pad = (32 - (hdr.len() % 32)) % 32;
+    hdr.resize(hdr.len() + pad, 0);
+    hdr.resize(hdr.len() + total_elems * 4, 0);
+    std::fs::write(path, hdr).unwrap();
+}
+
+#[test]
+fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
+    fn put_u32(v: &mut Vec<u8>, x: u32) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_u64(v: &mut Vec<u8>, x: u64) {
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    fn put_str(v: &mut Vec<u8>, s: &str) {
+        put_u64(v, s.len() as u64);
+        v.extend_from_slice(s.as_bytes());
+    }
+    fn put_kv_str(v: &mut Vec<u8>, k: &str, val: &str) {
+        put_str(v, k);
+        put_u32(v, 8);
+        put_str(v, val);
+    }
+    fn put_kv_u32(v: &mut Vec<u8>, k: &str, val: u32) {
+        put_str(v, k);
+        put_u32(v, 4);
+        put_u32(v, val);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Synthetic `nemotron_h` GGUF with 1 Mamba-2 layer + 1 Attention layer.
+    let nh_path = tmp.path().join("synth-nemotron-h.gguf");
+    let mut kv = Vec::new();
+    put_kv_str(&mut kv, "general.architecture", "nemotron_h");
+    put_kv_u32(&mut kv, "nemotron_h.block_count", 2);
+    put_kv_u32(&mut kv, "nemotron_h.embedding_length", 64);
+    put_kv_u32(&mut kv, "nemotron_h.attention.head_count", 4);
+    put_kv_u32(&mut kv, "nemotron_h.attention.head_count_kv", 2);
+    put_kv_u32(&mut kv, "nemotron_h.attention.key_length", 16);
+    put_kv_u32(&mut kv, "nemotron_h.ssm.inner_size", 128);
+    put_kv_u32(&mut kv, "nemotron_h.ssm.state_size", 16);
+    put_kv_u32(&mut kv, "nemotron_h.ssm.conv_kernel", 4);
+    put_kv_u32(&mut kv, "nemotron_h.ssm.group_count", 2);
+    put_kv_u32(&mut kv, "nemotron_h.ssm.time_step_rank", 4);
+    put_kv_u32(&mut kv, "nemotron_h.feed_forward_length", 128);
+    write_synth_budget_gguf(
+        &nh_path,
+        &kv,
+        12,
+        &[
+            ("token_embd.weight", &[64, 32]),
+            ("blk.0.ssm_in.weight", &[64, 128]),
+            ("blk.0.ssm_a", &[4]),
+            ("blk.1.attn_q.weight", &[64, 64]),
+        ],
+    );
+    let g_nh = Gguf::open(&nh_path).unwrap();
+    let b_nh = report_gguf(&g_nh, 8192, 1, 100.0).unwrap();
+    assert!(b_nh.weights_gib > 0.0, "weights={}", b_nh.weights_gib);
+    assert!(b_nh.kv_gib > 0.0, "kv={}", b_nh.kv_gib);
+    assert!(b_nh.state_gib > 0.0, "state={}", b_nh.state_gib);
+    assert!(!b_nh.warn);
+
+    // 2. Synthetic `mistral3` Nemotron-3.5-Decision GGUF (zero KV and zero recurrent state).
+    let nd_path = tmp.path().join("synth-nemotron-decision.gguf");
+    let mut kv2 = Vec::new();
+    put_kv_str(&mut kv2, "general.architecture", "mistral3");
+    put_kv_str(&mut kv2, "mistral3.decision.type", "nvidia-nemotron-decision");
+    write_synth_budget_gguf(
+        &nd_path,
+        &kv2,
+        2,
+        &[
+            ("token_embd.weight", &[64, 32]),
+            ("blk.0.attn_q.weight", &[64, 64]),
+            ("output.weight", &[64, 32]),
+        ],
+    );
+    let g_nd = Gguf::open(&nd_path).unwrap();
+    let b_nd = report_gguf(&g_nd, 8192, 1, 100.0).unwrap();
+    assert_eq!(b_nd.kv_gib, 0.0);
+    assert_eq!(b_nd.state_gib, 0.0);
+    assert!(b_nd.total_gib > 0.0);
+    assert!(!b_nd.warn);
 }

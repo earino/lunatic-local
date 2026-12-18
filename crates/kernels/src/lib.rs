@@ -10,6 +10,8 @@ pub mod cohere_asr;
 pub mod nemotron_asr;
 #[cfg(target_os = "macos")]
 pub mod whisper;
+pub mod nemotron_decision;
+pub mod nemotron_h;
 pub mod elementwise;
 pub mod flint;
 pub mod inkling;
