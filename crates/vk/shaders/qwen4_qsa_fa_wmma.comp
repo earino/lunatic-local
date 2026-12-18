@@ -117,8 +117,11 @@ void main() {
     uint row_half = lane >> 4u; // 0..1  (RDNA3 WMMA row_half)
 
     uint pos0 = fr.u[0];
-    uint n_segs = ((fr.u[3] & 0x40000000u) != 0u) ? fr.u[5] : 0u;
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x0FFFFFFFu);
+    uint shape = fr.u[3];
+    uint n_segs = ((shape & 0x40000000u) != 0u) ? fr.u[5] : 0u;
+    bool tree = (n_segs == 0u) && ((shape >> 28u) == 9u) && pc.n_tokens <= 16u;
+    uint fork = (shape >> 16u) & 255u, side = (shape >> 8u) & 255u;
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (shape & (tree ? 255u : 0x0FFFFFFFu));
     uint seg_off = 0u;
     uint seg_len = N;
     uint seg_gbase = 0u;
@@ -337,6 +340,8 @@ void main() {
                     uint r = r0 + row_half + 2u * e;
                     uint q_pos = log_q_pos0 + r;
                     bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
+                    // Tree rows fit in the last (non-interior) query tile.
+                    if (tree && r >= side && k_pos >= pos0 + fork && k_pos < pos0 + side) keep = false;
                     if (SPARSE != 0u && keep) {
                         uint n_pool = (q_pos + 1u) >> 2u;
                         if (n_pool > 512u && k_pos < (n_pool << 2u)) {

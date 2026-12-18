@@ -442,6 +442,14 @@ fn qwen35_moe_all_23_quants_decode_and_prefill_parity() -> Result<()> {
 }
 
 #[test]
+fn flint_xe_burst_verification_requires_opt_in() {
+    let Some(gpu) = hardware_gpu() else { return };
+    if cfg!(target_os = "linux") && gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+        assert_eq!(model::flint_gpu::FlintGpu::suffix_enabled(&gpu), std::env::var("LUNATIC_SUFFIX").as_deref() == Ok("1"));
+    }
+}
+
+#[test]
 fn flint_all_23_quants_decode_and_prefill_parity() -> Result<()> {
     let Some(gpu) = hardware_gpu() else { return Ok(()); };
 

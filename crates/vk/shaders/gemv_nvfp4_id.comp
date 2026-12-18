@@ -19,6 +19,9 @@ layout(constant_id = 0) const uint M = 1;
 layout(constant_id = 1) const uint USE_SWAR = 0;
 // Spec const TWO_ROWS: 1 = 2 rows/warp (2x MLP, 16 rows/WG) for M==1 short-K large grids (e.g. Flint moe_down K=512).
 layout(constant_id = 2) const uint TWO_ROWS = 0;
+// Flint verification: one weight sweep, two independent scalar reductions.
+// Flint shares each decoded weight across 1, 2 or 4 activation rows.
+layout(constant_id = 3) const uint EXTRA_ROWS = 0;
 
 layout(binding = 0) readonly buffer Cd2 { uvec2 codes2[]; } c2;
 layout(binding = 1) readonly buffer Pr  { uint params[]; } p;
@@ -84,6 +87,12 @@ int dp16(ivec4 w, ivec4 a) {
          + dotPacked4x8EXT(w.y, a.y)
          + dotPacked4x8EXT(w.z, a.z)
          + dotPacked4x8EXT(w.w, a.w);
+}
+
+// Keep the M=1 multiplication order even though batches only emit one row per warp.
+float scaled_dot(ivec4 w, ivec4 a, float sa, float ds) {
+    float dot16 = float(dp16(w, a));
+    return TWO_ROWS != 0u ? dot16 * (sa * ds) : dot16 * sa * ds;
 }
 
 void main() {
@@ -161,10 +170,12 @@ void main() {
         uint cbase = total_row * pc.n_blocks64 * 4u;
         uint pbase = total_row * pc.n_blocks64;
         uint act_slot = ((pc.apply_rw >> 8u) != 0u) ? ((pc.apply_rw >> 8u) - 1u) : slot;
+        // Flint gate/up shares one activation across each token's six experts.
+        if (pc.apply_rw == 2u) { act_slot = slot / 6u; }
         uint a4_off = (act_slot * pc.act_stride_u32) >> 2u;
         uint sa_off = act_slot * pc.sa_stride;
 
-        float acc = 0.0;
+        float acc = 0.0, second = 0.0, third = 0.0, fourth = 0.0;
         for (uint base = 0u; base < pc.n_blocks64; base += 8u) {
             uint blk = base + lb;
             if (blk < pc.n_blocks64) {
@@ -176,14 +187,40 @@ void main() {
                 ivec4 w4 = ivec4(e2m1_pack4(v.x & 0x0F0F0F0Fu), e2m1_pack4(v.y & 0x0F0F0F0Fu),
                                  e2m1_pack4((v.x >> 4u) & 0x0F0F0F0Fu), e2m1_pack4((v.y >> 4u) & 0x0F0F0F0Fu));
                 acc += float(dp16(w4, av)) * asc.s[sa_off + q8_blk] * ds;
+                if (EXTRA_ROWS != 0u) {
+                    ivec4 av1 = act4.a4[(pc.n_blocks64 + blk) * 4u + sub];
+                    second += float(dp16(w4, av1)) * asc.s[pc.n_blocks64 * 2u + q8_blk] * ds;
+                    if (EXTRA_ROWS == 3u) {
+                        ivec4 av2 = act4.a4[(2u * pc.n_blocks64 + blk) * 4u + sub];
+                        ivec4 av3 = act4.a4[(3u * pc.n_blocks64 + blk) * 4u + sub];
+                        third += float(dp16(w4, av2)) * asc.s[pc.n_blocks64 * 4u + q8_blk] * ds;
+                        fourth += float(dp16(w4, av3)) * asc.s[pc.n_blocks64 * 6u + q8_blk] * ds;
+                    }
+                }
             }
         }
         acc += subgroupShuffleXor(acc, 16u); acc += subgroupShuffleXor(acc, 8u);
         acc += subgroupShuffleXor(acc, 4u);  acc += subgroupShuffleXor(acc, 2u);
         acc += subgroupShuffleXor(acc, 1u);
+        if (EXTRA_ROWS != 0u) {
+            second += subgroupShuffleXor(second, 16u); second += subgroupShuffleXor(second, 8u);
+            second += subgroupShuffleXor(second, 4u);  second += subgroupShuffleXor(second, 2u);
+            second += subgroupShuffleXor(second, 1u);
+            if (lane == 0u) { o.outv[pc.n_rows + row] = second * wsb.ws[eid]; }
+            if (EXTRA_ROWS == 3u) {
+                for (uint d = 16u; d > 0u; d >>= 1u) {
+                    third += subgroupShuffleXor(third, d);
+                    fourth += subgroupShuffleXor(fourth, d);
+                }
+                if (lane == 0u) {
+                    o.outv[2u * pc.n_rows + row] = third * wsb.ws[eid];
+                    o.outv[3u * pc.n_rows + row] = fourth * wsb.ws[eid];
+                }
+            }
+        }
         if (lane == 0u) {
             float y = acc * wsb.ws[eid];
-            if ((pc.apply_rw & 0xFFu) != 0u) { y *= rwb.rw[slot]; }
+            if ((pc.apply_rw & 0xFFu) == 1u) { y *= rwb.rw[slot]; }
             o.outv[slot * pc.n_rows + row] = y;
         }
         return;
@@ -246,14 +283,14 @@ void main() {
             uint a4_idx = blk * 4u + sub;
             uint sa_idx = blk * 2u + (sub >> 1u);
 
-            acc0 += float(dp16(w4, sh_act[0][a4_idx])) * sh_sa[0][sa_idx] * ds;
-            if (M > 1u && cnt > 1u) { acc1 += float(dp16(w4, sh_act[min(1u, M - 1u)][a4_idx])) * sh_sa[min(1u, M - 1u)][sa_idx] * ds; }
-            if (M > 2u && cnt > 2u) { acc2 += float(dp16(w4, sh_act[min(2u, M - 1u)][a4_idx])) * sh_sa[min(2u, M - 1u)][sa_idx] * ds; }
-            if (M > 3u && cnt > 3u) { acc3 += float(dp16(w4, sh_act[min(3u, M - 1u)][a4_idx])) * sh_sa[min(3u, M - 1u)][sa_idx] * ds; }
-            if (M > 4u && cnt > 4u) { acc4 += float(dp16(w4, sh_act[min(4u, M - 1u)][a4_idx])) * sh_sa[min(4u, M - 1u)][sa_idx] * ds; }
-            if (M > 5u && cnt > 5u) { acc5 += float(dp16(w4, sh_act[min(5u, M - 1u)][a4_idx])) * sh_sa[min(5u, M - 1u)][sa_idx] * ds; }
-            if (M > 6u && cnt > 6u) { acc6 += float(dp16(w4, sh_act[min(6u, M - 1u)][a4_idx])) * sh_sa[min(6u, M - 1u)][sa_idx] * ds; }
-            if (M > 7u && cnt > 7u) { acc7 += float(dp16(w4, sh_act[min(7u, M - 1u)][a4_idx])) * sh_sa[min(7u, M - 1u)][sa_idx] * ds; }
+            acc0 += scaled_dot(w4, sh_act[0][a4_idx], sh_sa[0][sa_idx], ds);
+            if (M > 1u && cnt > 1u) { acc1 += scaled_dot(w4, sh_act[min(1u, M - 1u)][a4_idx], sh_sa[min(1u, M - 1u)][sa_idx], ds); }
+            if (M > 2u && cnt > 2u) { acc2 += scaled_dot(w4, sh_act[min(2u, M - 1u)][a4_idx], sh_sa[min(2u, M - 1u)][sa_idx], ds); }
+            if (M > 3u && cnt > 3u) { acc3 += scaled_dot(w4, sh_act[min(3u, M - 1u)][a4_idx], sh_sa[min(3u, M - 1u)][sa_idx], ds); }
+            if (M > 4u && cnt > 4u) { acc4 += scaled_dot(w4, sh_act[min(4u, M - 1u)][a4_idx], sh_sa[min(4u, M - 1u)][sa_idx], ds); }
+            if (M > 5u && cnt > 5u) { acc5 += scaled_dot(w4, sh_act[min(5u, M - 1u)][a4_idx], sh_sa[min(5u, M - 1u)][sa_idx], ds); }
+            if (M > 6u && cnt > 6u) { acc6 += scaled_dot(w4, sh_act[min(6u, M - 1u)][a4_idx], sh_sa[min(6u, M - 1u)][sa_idx], ds); }
+            if (M > 7u && cnt > 7u) { acc7 += scaled_dot(w4, sh_act[min(7u, M - 1u)][a4_idx], sh_sa[min(7u, M - 1u)][sa_idx], ds); }
         }
     }
 
@@ -264,7 +301,7 @@ void main() {
     ACC += subgroupShuffleXor(ACC, 1u); \
     if (lane == 0u) { \
         float y = ACC * ws; \
-        if (pc.apply_rw != 0u) { y *= rwb.rw[SL]; } \
+        if (pc.apply_rw != 0u) { y = TWO_ROWS != 0u ? ACC * (ws * rwb.rw[SL]) : y * rwb.rw[SL]; } \
         o.outv[SL * pc.n_rows + row] = y; \
     }
 

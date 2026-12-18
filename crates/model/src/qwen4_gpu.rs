@@ -379,8 +379,18 @@ impl DenseW {
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Q2K | Canonical::Q3K | Canonical::Q4K | Canonical::Q5K | Canonical::Q6K => {
-                let nb1_q6k = cfg!(target_os = "macos") && self.canon == Canonical::Q6K && self.k == 256;
-                let p = if nb1_q6k {
+                let nb1_q6k = self.canon == Canonical::Q6K && self.k == 256;
+                let xe = nb1_q6k && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
+                let metal = nb1_q6k && cfg!(target_os = "macos");
+                let p = if xe {
+                    gpu.new_pipe(
+                        kernels::KQ_SPV,
+                        &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
+                        8,
+                        256,
+                        &[(0, 7), (1, 192), (2, 18), (3, m), (4, 1), (5, 0), (6, 1)],
+                    )?
+                } else if metal {
                     pipe_kq_contig_m_spec(gpu, self.canon, m, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 } else if m == 1 {
                     kernels::inkling::pipe_kq_single(gpu, self.canon, self.k,
@@ -389,7 +399,7 @@ impl DenseW {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
                 let pc = kernels::PcL4t { n_rows: self.rows, n_blocks: self.k / 256 };
-                let gx = if nb1_q6k { self.rows.div_ceil(16) } else { self.rows.div_ceil(8) };
+                let gx = self.rows.div_ceil(if xe { 32 } else if metal { 16 } else { 8 });
                 Ok((push_pipe(pipes, p), bytemuck::bytes_of(&pc).to_vec(), gx, 1))
             }
             Canonical::Bf16 | Canonical::F16 if x_f32 != qctx.i_dummy => {

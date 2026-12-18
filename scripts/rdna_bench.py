@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -80,6 +81,8 @@ def measure(args, proc, depth, run, reuse=False):
     return dict(model=args.model.name, checkpoint=str(args.model.resolve()), binary=args.binary,
                 mode=args.mode, draft=str(args.draft.resolve()) if args.draft else None,
                 n_draft=args.n_draft, temperature=args.temperature, seed=args.seed,
+                overrides={k: os.environ[k] for k in ('LUNATIC_WEAVER', 'LUNATIC_SPEC_AUTO',
+                           'LUNATIC_SPEC_SAMPLE', 'LUNATIC_KV_F16', 'LUNATIC_QSA_INT8') if k in os.environ},
                 task=args.task, reuse=reuse,
                 run=run, ctx=args.ctx, depth=depth, prompt=usage['prompt_tokens'], cached=cached,
                 completion=count, ttft_ms=round(1000 * (first-start), 2),

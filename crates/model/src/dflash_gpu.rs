@@ -869,7 +869,7 @@ impl DFlashGpu {
             Elem::new(gpu, &keep[i_am_vals], &keep[i_am_idxs], &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe,
         );
 
-        let p_weaver = if !cfg!(target_os = "macos") && std::env::var("LUNATIC_WEAVER").as_deref() == Ok("1") {
+        let p_weaver = if !cfg!(target_os = "macos") && matches!(std::env::var("LUNATIC_WEAVER").as_deref(), Ok("1" | "parallel")) {
             Some(push_pipe(&mut pipes, Elem::new(gpu, &keep[i_logits], &keep[i_dummy],
                 &keep[i_dummy], &keep[i_dummy], &keep[i_draft_out])?.pipe))
         } else { None };

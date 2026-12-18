@@ -138,6 +138,8 @@ pub(crate) struct Qwen35Prefill {
     // Convolution, decay/beta and GDN pipeline indices in execution order.
     recurrent_ops: Vec<[usize; 3]>,
     replay_inputs: Option<usize>,
+    tap_rows: Option<(usize, u64)>,
+    kv: (usize, u64),
     i_big0: usize,
     i_ba: usize,
     bufs: Vec<Buf>,
@@ -657,6 +659,8 @@ impl Qwen35Prefill {
             layer_inputs,
             recurrent_ops,
             replay_inputs: None,
+            tap_rows: None,
+            kv: (i_kv_cache, 2 * nkv as u64 * if kv_q8 { 68 * 4 } else { 256 * 2 }),
             i_big0,
             i_ba,
             mtp_steps,
@@ -680,6 +684,7 @@ impl Qwen35Prefill {
             self.recurrent_ops.len() as u64 * 16 * row as u64)?);
         let idx = alloc_bytes(&mut self.bufs, gpu, self.n_cap as u64 * stride as u64 * 2)?;
         let h = &self.bufs[self.i_pf_h];
+        self.tap_rows = Some((idx, stride as u64 * 2));
         let taps = &self.bufs[idx];
         let pi = push_pipe(&mut self.pipes, pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, h, taps, h, h, h, h)?);
         // Insert in reverse execution order, preserving the GGUF feature-column order.
@@ -716,6 +721,32 @@ impl Qwen35Prefill {
 
     pub fn run_chunk(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
         self.execute(gpu, pos0, n, with_mtp, false, None)
+    }
+
+    /// Move selected alternate rows into the rejected main suffix. All copies
+    /// are disjoint: the planner limits the side to the main suffix length.
+    pub fn compact_branch(&self, gpu: &Gpu, keep: &[Buf], pos: u32, fork: usize, side: usize, count: usize) -> Result<()> {
+        anyhow::ensure!(fork + count <= side && side + count <= 16 && count != 0, "invalid branch copy");
+        let mut items = Vec::new();
+        let mut copy = |buf, base, bytes| {
+            items.push(Item::Copy(buf, base + side as u64 * bytes, buf, base + fork as u64 * bytes, count as u64 * bytes));
+        };
+        let (kv, bytes) = self.kv;
+        for layer in 0..self.cfg.n_attn() as u64 {
+            copy(&keep[kv], (layer * self.ctx as u64 + pos as u64) * bytes, bytes);
+        }
+        let (taps, stride) = self.tap_rows.unwrap();
+        copy(self.buf(taps), 0, stride);
+        let saved = self.buf(self.replay_inputs.unwrap());
+        let qkv = self.cfg.conv_dim() as u64 * 2;
+        let ba = self.cfg.dt_rank as u64 * 8;
+        for layer in 0..self.recurrent_ops.len() as u64 {
+            let base = layer * 16 * (qkv + ba);
+            copy(saved, base, qkv);
+            copy(saved, base + 16 * qkv, ba);
+        }
+        gpu.run_items(&items, 1)?;
+        Ok(())
     }
 
     pub fn replay_accepted(&self, gpu: &Gpu, pos: u32, slot: usize, slots: usize, n: usize) -> Result<()> {

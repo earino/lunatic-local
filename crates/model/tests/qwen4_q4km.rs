@@ -3649,13 +3649,14 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
     })?;
     let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
     let mut accepted = 0;
-    for max_new in 1..=12usize {
+    for max_new in (1..=12usize).chain([257]) {
         let mut out_p = Vec::new();
         plain.reset_state(&gpu)?;
         plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
             out_p.push(t);
             true
         })?;
+        assert_eq!(out_p.len(), max_new);
         let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
         let mut out_s = Vec::new();
         spec.reset_state(&gpu)?;
@@ -3672,10 +3673,13 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
         for nd in [1usize, 2] {
             let mut out_m = Vec::new();
             spec.reset_state(&gpu)?;
-            spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
+            let stats = spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
                 out_m.push(t);
                 true
             })?;
+            if max_new == 257 {
+                assert!(stats.drafted - stats.accepted > nd, "need a rejection before the last round");
+            }
             let hit_m = spec.restore_prefix_or_reset(&gpu, &query, false)?;
             assert_eq!(out_m, out_p, "max_new {max_new} mtp(nd={nd}): outputs differ");
             assert_eq!(hit_m, hit_p, "max_new {max_new} mtp(nd={nd}): turn anchor at {hit_m}, plain at {hit_p}");
