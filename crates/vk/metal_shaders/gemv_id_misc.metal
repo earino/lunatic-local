@@ -154,6 +154,369 @@ inline void accum_sub16_f4(
     }
 }
 
+inline int dot_q4_2l_s4(uint2 qw, short4 al0, short4 al1, short4 ah0, short4 ah1) {
+    short4 p = short4(as_type<uchar4>(qw.x & 0x0F0F0F0Fu)) * al0;
+    p += short4(as_type<uchar4>(qw.y & 0x0F0F0F0Fu)) * al1;
+    p += short4(as_type<uchar4>((qw.x >> 4u) & 0x0F0F0F0Fu)) * ah0;
+    p += short4(as_type<uchar4>((qw.y >> 4u) & 0x0F0F0F0Fu)) * ah1;
+    return (int(p.x) + int(p.y)) + (int(p.z) + int(p.w));
+}
+
+inline int dot_q5_4l_s4(uint vui, uint qh, uint sub, short4 al, short4 ah) {
+    uint qh_lo = (qh >> (sub * 4u)) & 0xFu;
+    uint qh_hi = (qh >> (16u + sub * 4u)) & 0xFu;
+    uint h0 = (qh_lo * 0x02040810u) & 0x10101010u;
+    uint h1 = (qh_hi * 0x02040810u) & 0x10101010u;
+    short4 p = short4(as_type<uchar4>((vui & 0x0F0F0F0Fu) | h0)) * al
+             + short4(as_type<uchar4>(((vui >> 4u) & 0x0F0F0F0Fu) | h1)) * ah;
+    return (int(p.x) + int(p.y)) + (int(p.z) + int(p.w));
+}
+
+inline float dot_q8_4l_f4(uint2 qw, float4 a0, float4 a1) {
+    float4 p = fma(float4(as_type<char4>(qw.y)), a1, float4(as_type<char4>(qw.x)) * a0);
+    return (p.x + p.y) + (p.z + p.w);
+}
+
+#if SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
+template <uint ROWS_PER_SG>
+inline void accum_m1_fast_tile(
+    uint t_len,
+    uint b_tile,
+    uint lane,
+    device const uint* codes,
+    device const uint* params,
+    threadgroup const int* sh_ai8,
+    threadgroup const float* sh_sa,
+    uint cbase0, uint cbase1, uint cbase2, uint cbase3,
+    uint pbase0, uint pbase1, uint pbase2, uint pbase3,
+    thread float& acc0, thread float& acc1, thread float& acc2, thread float& acc3
+) {
+#if SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 10u
+    device const half* params_h = reinterpret_cast<device const half*>(params);
+#endif
+    uint lb = lane >> 1u, sub2 = lane & 1u;
+    for (uint base = 0u; base < t_len; base += 16u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            int2 al_v = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + l_blk * 8u + sub2 * 2u);
+            int2 ah_v = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + l_blk * 8u + 4u + sub2 * 2u);
+            float sa = sh_sa[l_blk];
+            short4 al0 = short4(as_type<char4>(al_v.x)), al1 = short4(as_type<char4>(al_v.y));
+            short4 ah0 = short4(as_type<char4>(ah_v.x)), ah1 = short4(as_type<char4>(ah_v.y));
+            short4 s4 = (al0 + al1) + (ah0 + ah1);
+            int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
+
+            uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase0 + blk * 4u + sub2 * 2u);
+            uint2 qw1 = (ROWS_PER_SG >= 2u) ? *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 4u + sub2 * 2u) : uint2(0u);
+    #if SPEC_0 == 10u
+            float d0 = float(params_h[pbase0 + blk]);
+            float d1 = (ROWS_PER_SG >= 2u) ? float(params_h[pbase1 + blk]) : 0.0f;
+            int id0 = dot_q4_2l_s4(qw0, al0, al1, ah0, ah1);
+            acc0 = fma(sa * d0, float(id0 - (iasum << 3)), acc0);
+            if (ROWS_PER_SG >= 2u) {
+                int id1 = dot_q4_2l_s4(qw1, al0, al1, ah0, ah1);
+                acc1 = fma(sa * d1, float(id1 - (iasum << 3)), acc1);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                uint2 qw2 = *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 4u + sub2 * 2u);
+                uint2 qw3 = *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 4u + sub2 * 2u);
+                float d2 = float(params_h[pbase2 + blk]);
+                float d3 = float(params_h[pbase3 + blk]);
+                int id2 = dot_q4_2l_s4(qw2, al0, al1, ah0, ah1);
+                int id3 = dot_q4_2l_s4(qw3, al0, al1, ah0, ah1);
+                acc2 = fma(sa * d2, float(id2 - (iasum << 3)), acc2);
+                acc3 = fma(sa * d3, float(id3 - (iasum << 3)), acc3);
+            }
+    #else
+            half2 dm0 = as_type<half2>(params[pbase0 + blk]);
+            half2 dm1 = (ROWS_PER_SG >= 2u) ? as_type<half2>(params[pbase1 + blk]) : half2(0.0h);
+            int id0 = dot_q4_2l_s4(qw0, al0, al1, ah0, ah1);
+            acc0 = fma(sa, fma(float(dm0.x), float(id0), float(dm0.y) * float(iasum)), acc0);
+            if (ROWS_PER_SG >= 2u) {
+                int id1 = dot_q4_2l_s4(qw1, al0, al1, ah0, ah1);
+                acc1 = fma(sa, fma(float(dm1.x), float(id1), float(dm1.y) * float(iasum)), acc1);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                uint2 qw2 = *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 4u + sub2 * 2u);
+                uint2 qw3 = *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 4u + sub2 * 2u);
+                half2 dm2 = as_type<half2>(params[pbase2 + blk]);
+                half2 dm3 = as_type<half2>(params[pbase3 + blk]);
+                int id2 = dot_q4_2l_s4(qw2, al0, al1, ah0, ah1);
+                int id3 = dot_q4_2l_s4(qw3, al0, al1, ah0, ah1);
+                acc2 = fma(sa, fma(float(dm2.x), float(id2), float(dm2.y) * float(iasum)), acc2);
+                acc3 = fma(sa, fma(float(dm3.x), float(id3), float(dm3.y) * float(iasum)), acc3);
+            }
+    #endif
+        }
+    }
+#elif SPEC_0 == 0u
+    device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
+    uint lb = lane >> 2u, sub = lane & 3u;
+    for (uint base = 0u; base < t_len; base += 8u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            device const ushort* pu0 = reinterpret_cast<device const ushort*>(params8 + pbase0 + blk * 6u);
+            float d0 = float(as_type<half>(pu0[0]));
+            uint qh0 = uint(pu0[1]) | (uint(pu0[2]) << 16u);
+            uint vui0 = codes[cbase0 + blk * 4u + sub];
+            float d1 = 0.0f;
+            uint qh1 = 0u, vui1 = 0u;
+            if (ROWS_PER_SG >= 2u) {
+                device const ushort* pu1 = reinterpret_cast<device const ushort*>(params8 + pbase1 + blk * 6u);
+                d1 = float(as_type<half>(pu1[0]));
+                qh1 = uint(pu1[1]) | (uint(pu1[2]) << 16u);
+                vui1 = codes[cbase1 + blk * 4u + sub];
+            }
+
+            int a0 = sh_ai8[l_blk * 8u + sub];
+            int a1 = sh_ai8[l_blk * 8u + 4u + sub];
+            float sa = sh_sa[l_blk];
+            short4 al = short4(as_type<char4>(a0)), ah = short4(as_type<char4>(a1));
+            short4 s4 = al + ah;
+            int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
+
+            acc0 = fma(sa * d0, float(dot_q5_4l_s4(vui0, qh0, sub, al, ah) - (iasum << 4)), acc0);
+            if (ROWS_PER_SG >= 2u) {
+                acc1 = fma(sa * d1, float(dot_q5_4l_s4(vui1, qh1, sub, al, ah) - (iasum << 4)), acc1);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                device const ushort* pu2 = reinterpret_cast<device const ushort*>(params8 + pbase2 + blk * 6u);
+                float d2 = float(as_type<half>(pu2[0]));
+                uint qh2 = uint(pu2[1]) | (uint(pu2[2]) << 16u);
+                uint vui2 = codes[cbase2 + blk * 4u + sub];
+                acc2 = fma(sa * d2, float(dot_q5_4l_s4(vui2, qh2, sub, al, ah) - (iasum << 4)), acc2);
+
+                device const ushort* pu3 = reinterpret_cast<device const ushort*>(params8 + pbase3 + blk * 6u);
+                float d3 = float(as_type<half>(pu3[0]));
+                uint qh3 = uint(pu3[1]) | (uint(pu3[2]) << 16u);
+                uint vui3 = codes[cbase3 + blk * 4u + sub];
+                acc3 = fma(sa * d3, float(dot_q5_4l_s4(vui3, qh3, sub, al, ah) - (iasum << 4)), acc3);
+            }
+        }
+    }
+#elif SPEC_0 == 5u
+    uint lb = lane >> 2u, sub = lane & 3u;
+    for (uint base = 0u; base < t_len; base += 8u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase0 + blk * 8u + sub * 2u);
+            uint pidx0 = pbase0 + blk;
+            half2 ph0 = as_type<half2>(params[pidx0 >> 1u]);
+            float d0 = float(((pidx0 & 1u) == 0u) ? ph0.x : ph0.y);
+            uint2 qw1 = uint2(0u);
+            float d1 = 0.0f;
+            if (ROWS_PER_SG >= 2u) {
+                qw1 = *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 8u + sub * 2u);
+                uint pidx1 = pbase1 + blk;
+                half2 ph1 = as_type<half2>(params[pidx1 >> 1u]);
+                d1 = float(((pidx1 & 1u) == 0u) ? ph1.x : ph1.y);
+            }
+
+            int2 av = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + l_blk * 8u + sub * 2u);
+            float sa = sh_sa[l_blk];
+            float4 a0 = float4(as_type<char4>(av.x)), a1 = float4(as_type<char4>(av.y));
+
+            acc0 = fma(d0 * sa, dot_q8_4l_f4(qw0, a0, a1), acc0);
+            if (ROWS_PER_SG >= 2u) {
+                acc1 = fma(d1 * sa, dot_q8_4l_f4(qw1, a0, a1), acc1);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                uint2 qw2 = *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 8u + sub * 2u);
+                uint pidx2 = pbase2 + blk;
+                half2 ph2 = as_type<half2>(params[pidx2 >> 1u]);
+                float d2 = float(((pidx2 & 1u) == 0u) ? ph2.x : ph2.y);
+                acc2 = fma(d2 * sa, dot_q8_4l_f4(qw2, a0, a1), acc2);
+
+                uint2 qw3 = *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 8u + sub * 2u);
+                uint pidx3 = pbase3 + blk;
+                half2 ph3 = as_type<half2>(params[pidx3 >> 1u]);
+                float d3 = float(((pidx3 & 1u) == 0u) ? ph3.x : ph3.y);
+                acc3 = fma(d3 * sa, dot_q8_4l_f4(qw3, a0, a1), acc3);
+            }
+        }
+    }
+#endif
+}
+
+template <uint ROWS_PER_SG, uint MAX_M>
+inline void accum_multi_fast_tile(
+    uint t_len,
+    uint b_tile,
+    uint cnt,
+    uint lane,
+    device const uint* codes,
+    device const uint* params,
+    threadgroup const int* sh_ai8,
+    threadgroup const float* sh_sa,
+    uint cbase0, uint cbase1, uint cbase2, uint cbase3,
+    uint pbase0, uint pbase1, uint pbase2, uint pbase3,
+    thread float* acc0_m, thread float* acc1_m, thread float* acc2_m, thread float* acc3_m
+) {
+#if SPEC_0 == 10u || SPEC_0 == 11u
+#if SPEC_0 == 10u
+    device const half* params_h = reinterpret_cast<device const half*>(params);
+#endif
+    uint lb = lane >> 1u, sub2 = lane & 1u;
+    for (uint base = 0u; base < t_len; base += 16u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase0 + blk * 4u + sub2 * 2u);
+            uint2 qw1 = (ROWS_PER_SG >= 2u) ? *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 4u + sub2 * 2u) : uint2(0u);
+            uint2 qw2 = (ROWS_PER_SG >= 4u) ? *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 4u + sub2 * 2u) : uint2(0u);
+            uint2 qw3 = (ROWS_PER_SG >= 4u) ? *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 4u + sub2 * 2u) : uint2(0u);
+    #if SPEC_0 == 10u
+            float d0 = float(params_h[pbase0 + blk]);
+            float d1 = (ROWS_PER_SG >= 2u) ? float(params_h[pbase1 + blk]) : 0.0f;
+            float d2 = (ROWS_PER_SG >= 4u) ? float(params_h[pbase2 + blk]) : 0.0f;
+            float d3 = (ROWS_PER_SG >= 4u) ? float(params_h[pbase3 + blk]) : 0.0f;
+    #else
+            half2 dm0 = as_type<half2>(params[pbase0 + blk]);
+            half2 dm1 = (ROWS_PER_SG >= 2u) ? as_type<half2>(params[pbase1 + blk]) : half2(0.0h);
+            half2 dm2 = (ROWS_PER_SG >= 4u) ? as_type<half2>(params[pbase2 + blk]) : half2(0.0h);
+            half2 dm3 = (ROWS_PER_SG >= 4u) ? as_type<half2>(params[pbase3 + blk]) : half2(0.0h);
+    #endif
+            for (uint k = 0u; k < cnt; ++k) {
+                uint sb_l = k * t_len + l_blk;
+                int2 al_v = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + sb_l * 8u + sub2 * 2u);
+                int2 ah_v = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + sb_l * 8u + 4u + sub2 * 2u);
+                float sa = sh_sa[sb_l];
+                short4 al0 = short4(as_type<char4>(al_v.x)), al1 = short4(as_type<char4>(al_v.y));
+                short4 ah0 = short4(as_type<char4>(ah_v.x)), ah1 = short4(as_type<char4>(ah_v.y));
+                short4 s4 = (al0 + al1) + (ah0 + ah1);
+                int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
+
+                int id0 = dot_q4_2l_s4(qw0, al0, al1, ah0, ah1);
+    #if SPEC_0 == 10u
+                acc0_m[k] = fma(sa * d0, float(id0 - (iasum << 3)), acc0_m[k]);
+    #else
+                acc0_m[k] = fma(sa, fma(float(dm0.x), float(id0), float(dm0.y) * float(iasum)), acc0_m[k]);
+    #endif
+                if (ROWS_PER_SG >= 2u) {
+                    int id1 = dot_q4_2l_s4(qw1, al0, al1, ah0, ah1);
+    #if SPEC_0 == 10u
+                    acc1_m[k] = fma(sa * d1, float(id1 - (iasum << 3)), acc1_m[k]);
+    #else
+                    acc1_m[k] = fma(sa, fma(float(dm1.x), float(id1), float(dm1.y) * float(iasum)), acc1_m[k]);
+    #endif
+                }
+                if (ROWS_PER_SG >= 4u) {
+                    int id2 = dot_q4_2l_s4(qw2, al0, al1, ah0, ah1);
+                    int id3 = dot_q4_2l_s4(qw3, al0, al1, ah0, ah1);
+    #if SPEC_0 == 10u
+                    acc2_m[k] = fma(sa * d2, float(id2 - (iasum << 3)), acc2_m[k]);
+                    acc3_m[k] = fma(sa * d3, float(id3 - (iasum << 3)), acc3_m[k]);
+    #else
+                    acc2_m[k] = fma(sa, fma(float(dm2.x), float(id2), float(dm2.y) * float(iasum)), acc2_m[k]);
+                    acc3_m[k] = fma(sa, fma(float(dm3.x), float(id3), float(dm3.y) * float(iasum)), acc3_m[k]);
+    #endif
+                }
+            }
+        }
+    }
+#elif SPEC_0 == 0u
+    device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
+    uint lb = lane >> 2u, sub = lane & 3u;
+    for (uint base = 0u; base < t_len; base += 8u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            device const ushort* pu0 = reinterpret_cast<device const ushort*>(params8 + pbase0 + blk * 6u);
+            float d0 = float(as_type<half>(pu0[0]));
+            uint qh0 = uint(pu0[1]) | (uint(pu0[2]) << 16u);
+            uint vui0 = codes[cbase0 + blk * 4u + sub];
+            float d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            uint qh1 = 0u, qh2 = 0u, qh3 = 0u, vui1 = 0u, vui2 = 0u, vui3 = 0u;
+            if (ROWS_PER_SG >= 2u) {
+                device const ushort* pu1 = reinterpret_cast<device const ushort*>(params8 + pbase1 + blk * 6u);
+                d1 = float(as_type<half>(pu1[0]));
+                qh1 = uint(pu1[1]) | (uint(pu1[2]) << 16u);
+                vui1 = codes[cbase1 + blk * 4u + sub];
+            }
+            if (ROWS_PER_SG >= 4u) {
+                device const ushort* pu2 = reinterpret_cast<device const ushort*>(params8 + pbase2 + blk * 6u);
+                d2 = float(as_type<half>(pu2[0]));
+                qh2 = uint(pu2[1]) | (uint(pu2[2]) << 16u);
+                vui2 = codes[cbase2 + blk * 4u + sub];
+                device const ushort* pu3 = reinterpret_cast<device const ushort*>(params8 + pbase3 + blk * 6u);
+                d3 = float(as_type<half>(pu3[0]));
+                qh3 = uint(pu3[1]) | (uint(pu3[2]) << 16u);
+                vui3 = codes[cbase3 + blk * 4u + sub];
+            }
+            for (uint k = 0u; k < cnt; ++k) {
+                uint sb_l = k * t_len + l_blk;
+                int a0 = sh_ai8[sb_l * 8u + sub];
+                int a1 = sh_ai8[sb_l * 8u + 4u + sub];
+                float sa = sh_sa[sb_l];
+                short4 al = short4(as_type<char4>(a0)), ah = short4(as_type<char4>(a1));
+                short4 s4 = al + ah;
+                int iasum = (int(s4.x) + int(s4.y)) + (int(s4.z) + int(s4.w));
+
+                acc0_m[k] = fma(sa * d0, float(dot_q5_4l_s4(vui0, qh0, sub, al, ah) - (iasum << 4)), acc0_m[k]);
+                if (ROWS_PER_SG >= 2u) {
+                    acc1_m[k] = fma(sa * d1, float(dot_q5_4l_s4(vui1, qh1, sub, al, ah) - (iasum << 4)), acc1_m[k]);
+                }
+                if (ROWS_PER_SG >= 4u) {
+                    acc2_m[k] = fma(sa * d2, float(dot_q5_4l_s4(vui2, qh2, sub, al, ah) - (iasum << 4)), acc2_m[k]);
+                    acc3_m[k] = fma(sa * d3, float(dot_q5_4l_s4(vui3, qh3, sub, al, ah) - (iasum << 4)), acc3_m[k]);
+                }
+            }
+        }
+    }
+#elif SPEC_0 == 5u
+    uint lb = lane >> 2u, sub = lane & 3u;
+    for (uint base = 0u; base < t_len; base += 8u) {
+        uint l_blk = base + lb;
+        if (l_blk < t_len) {
+            uint blk = b_tile + l_blk;
+            uint2 qw0 = *reinterpret_cast<device const uint2*>(codes + cbase0 + blk * 8u + sub * 2u);
+            uint pidx0 = pbase0 + blk;
+            half2 ph0 = as_type<half2>(params[pidx0 >> 1u]);
+            float d0 = float(((pidx0 & 1u) == 0u) ? ph0.x : ph0.y);
+            uint2 qw1 = uint2(0u), qw2 = uint2(0u), qw3 = uint2(0u);
+            float d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (ROWS_PER_SG >= 2u) {
+                qw1 = *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 8u + sub * 2u);
+                uint pidx1 = pbase1 + blk;
+                half2 ph1 = as_type<half2>(params[pidx1 >> 1u]);
+                d1 = float(((pidx1 & 1u) == 0u) ? ph1.x : ph1.y);
+            }
+            if (ROWS_PER_SG >= 4u) {
+                qw2 = *reinterpret_cast<device const uint2*>(codes + cbase2 + blk * 8u + sub * 2u);
+                uint pidx2 = pbase2 + blk;
+                half2 ph2 = as_type<half2>(params[pidx2 >> 1u]);
+                d2 = float(((pidx2 & 1u) == 0u) ? ph2.x : ph2.y);
+
+                qw3 = *reinterpret_cast<device const uint2*>(codes + cbase3 + blk * 8u + sub * 2u);
+                uint pidx3 = pbase3 + blk;
+                half2 ph3 = as_type<half2>(params[pidx3 >> 1u]);
+                d3 = float(((pidx3 & 1u) == 0u) ? ph3.x : ph3.y);
+            }
+            for (uint k = 0u; k < cnt; ++k) {
+                uint sb_l = k * t_len + l_blk;
+                int2 av = *reinterpret_cast<threadgroup const int2*>(sh_ai8 + sb_l * 8u + sub * 2u);
+                float sa = sh_sa[sb_l];
+                float4 a0 = float4(as_type<char4>(av.x)), a1 = float4(as_type<char4>(av.y));
+
+                acc0_m[k] = fma(d0 * sa, dot_q8_4l_f4(qw0, a0, a1), acc0_m[k]);
+                if (ROWS_PER_SG >= 2u) {
+                    acc1_m[k] = fma(d1 * sa, dot_q8_4l_f4(qw1, a0, a1), acc1_m[k]);
+                }
+                if (ROWS_PER_SG >= 4u) {
+                    acc2_m[k] = fma(d2 * sa, dot_q8_4l_f4(qw2, a0, a1), acc2_m[k]);
+                    acc3_m[k] = fma(d3 * sa, dot_q8_4l_f4(qw3, a0, a1), acc3_m[k]);
+                }
+            }
+        }
+    }
+#endif
+}
+#endif
+
 kernel void main0(
     device const uint*  codes  [[buffer(0)]],
     device const uint*  params [[buffer(1)]],
@@ -195,6 +558,164 @@ kernel void main0(
 
     // Fit all SLM strictly within ~10 KiB for Q4_K (FMT 3) so M4 executes 3 WGs/core at M=8;
     // keep 2048 words for IQ4_XS (FMT 2) at M>=4 so K=2048 uses 2 passes instead of 4.
+#if SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u || SPEC_0 == 11u
+    // Compact 9.0 KiB pure-int8 SLM (3 WGs/core on Apple M4) with un-tiled fast path + SPEC_4 in {0,1,2} (1/2/4 rows/sg)
+    threadgroup int   sh_ai8[2048];
+    threadgroup float sh_sa[256];
+
+    constexpr uint ROWS_PER_SG = (SPEC_4 == 2u) ? 4u : ((SPEC_4 == 1u) ? 2u : 1u);
+    uint row = (wg_id.x * (WG / 32u) + sg_id) * ROWS_PER_SG;
+    bool row_valid = (row < pc.n_rows);
+    uint tr0 = row_valid ? (eid * pc.n_rows + row) : 0u;
+    uint tr1 = (row_valid && ((row + 1u) < pc.n_rows)) ? (eid * pc.n_rows + row + 1u) : tr0;
+    uint tr2 = (row_valid && ((row + 2u) < pc.n_rows)) ? (eid * pc.n_rows + row + 2u) : tr0;
+    uint tr3 = (row_valid && ((row + 3u) < pc.n_rows)) ? (eid * pc.n_rows + row + 3u) : tr0;
+    #if SPEC_0 == 0u
+    constexpr uint C_MUL = 4u, P_MUL = 6u;
+    #elif SPEC_0 == 5u
+    constexpr uint C_MUL = 8u, P_MUL = 1u;
+    #else
+    constexpr uint C_MUL = 4u, P_MUL = 1u;
+    #endif
+    uint cbase0 = tr0 * pc.n_blocks * C_MUL, pbase0 = tr0 * pc.n_blocks * P_MUL;
+    uint cbase1 = tr1 * pc.n_blocks * C_MUL, pbase1 = tr1 * pc.n_blocks * P_MUL;
+    uint cbase2 = tr2 * pc.n_blocks * C_MUL, pbase2 = tr2 * pc.n_blocks * P_MUL;
+    uint cbase3 = tr3 * pc.n_blocks * C_MUL, pbase3 = tr3 * pc.n_blocks * P_MUL;
+
+    bool single_tile = (cnt * pc.n_blocks <= 256u);
+
+    if (cnt == 1u) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (single_tile) {
+            uint t_words = pc.n_blocks * 8u;
+            for (uint i = tid; i < t_words; i += WG) { sh_ai8[i] = act[ao0 + i]; }
+            for (uint i = tid; i < pc.n_blocks; i += WG) { sh_sa[i] = asc[so0 + i]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row_valid) {
+                accum_m1_fast_tile<ROWS_PER_SG>(
+                    pc.n_blocks, 0u, lane, codes, params, sh_ai8, sh_sa,
+                    cbase0, cbase1, cbase2, cbase3, pbase0, pbase1, pbase2, pbase3,
+                    acc0, acc1, acc2, acc3
+                );
+            }
+        } else {
+            uint tile_blks = 256u;
+            for (uint b_tile = 0u; b_tile < pc.n_blocks; b_tile += tile_blks) {
+                uint t_len = min(tile_blks, pc.n_blocks - b_tile);
+                uint t_words = t_len * 8u;
+                uint aok = ao0 + b_tile * 8u;
+                uint sok = so0 + b_tile;
+                for (uint i = tid; i < t_words; i += WG) { sh_ai8[i] = act[aok + i]; }
+                for (uint i = tid; i < t_len;   i += WG) { sh_sa[i]  = asc[sok + i]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (row_valid) {
+                    accum_m1_fast_tile<ROWS_PER_SG>(
+                        t_len, b_tile, lane, codes, params, sh_ai8, sh_sa,
+                        cbase0, cbase1, cbase2, cbase3, pbase0, pbase1, pbase2, pbase3,
+                        acc0, acc1, acc2, acc3
+                    );
+                }
+                if (b_tile + tile_blks < pc.n_blocks) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+        }
+        if (!row_valid) { return; }
+        float rw0 = (rw_lo != 0u) ? rwb[sl[0]] : 1.0f;
+        float v0 = simd_sum(acc0);
+        if (lane == 0u) { outv[sl[0] * pc.n_rows + row] = (rw_lo != 0u) ? (v0 * rw0) : v0; }
+        if (ROWS_PER_SG >= 2u) {
+            float v1 = simd_sum(acc1);
+            if (lane == 0u && (row + 1u) < pc.n_rows) {
+                outv[sl[0] * pc.n_rows + row + 1u] = (rw_lo != 0u) ? (v1 * rw0) : v1;
+            }
+        }
+        if (ROWS_PER_SG >= 4u) {
+            float v2 = simd_sum(acc2);
+            float v3 = simd_sum(acc3);
+            if (lane == 0u) {
+                if ((row + 2u) < pc.n_rows) { outv[sl[0] * pc.n_rows + row + 2u] = (rw_lo != 0u) ? (v2 * rw0) : v2; }
+                if ((row + 3u) < pc.n_rows) { outv[sl[0] * pc.n_rows + row + 3u] = (rw_lo != 0u) ? (v3 * rw0) : v3; }
+            }
+        }
+        return;
+    }
+
+    float acc0_m[M], acc1_m[M], acc2_m[M], acc3_m[M];
+    #pragma unroll
+    for (uint k = 0u; k < M; ++k) {
+        acc0_m[k] = 0.0f;
+        acc1_m[k] = 0.0f;
+        acc2_m[k] = 0.0f;
+        acc3_m[k] = 0.0f;
+    }
+
+    if (single_tile) {
+        uint t_words = pc.n_blocks * 8u;
+        for (uint k = 0u; k < cnt; ++k) {
+            uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+            uint aok = ask_k * pc.act_stride_u32;
+            uint sok = ask_k * pc.sa_stride;
+            for (uint i = tid; i < t_words; i += WG) { sh_ai8[k * t_words + i] = act[aok + i]; }
+            for (uint i = tid; i < pc.n_blocks; i += WG) { sh_sa[k * pc.n_blocks + i] = asc[sok + i]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row_valid) {
+            accum_multi_fast_tile<ROWS_PER_SG, M>(
+                pc.n_blocks, 0u, cnt, lane, codes, params, sh_ai8, sh_sa,
+                cbase0, cbase1, cbase2, cbase3, pbase0, pbase1, pbase2, pbase3,
+                acc0_m, acc1_m, acc2_m, acc3_m
+            );
+        }
+    } else {
+        uint tile_blks = max(16u, (256u / cnt) & ~15u);
+        for (uint b_tile = 0u; b_tile < pc.n_blocks; b_tile += tile_blks) {
+            uint t_len = min(tile_blks, pc.n_blocks - b_tile);
+            uint t_words = t_len * 8u;
+            for (uint k = 0u; k < cnt; ++k) {
+                uint ask_k = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
+                uint aok = ask_k * pc.act_stride_u32 + b_tile * 8u;
+                uint sok = ask_k * pc.sa_stride + b_tile;
+                for (uint i = tid; i < t_words; i += WG) { sh_ai8[k * t_words + i] = act[aok + i]; }
+                for (uint i = tid; i < t_len;   i += WG) { sh_sa[k * t_len + i]   = asc[sok + i]; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (row_valid) {
+                accum_multi_fast_tile<ROWS_PER_SG, M>(
+                    t_len, b_tile, cnt, lane, codes, params, sh_ai8, sh_sa,
+                    cbase0, cbase1, cbase2, cbase3, pbase0, pbase1, pbase2, pbase3,
+                    acc0_m, acc1_m, acc2_m, acc3_m
+                );
+            }
+            if (b_tile + tile_blks < pc.n_blocks) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (!row_valid) { return; }
+    for (uint k = 0u; k < cnt; ++k) {
+        float rw_k = (rw_lo != 0u) ? rwb[sl[k]] : 1.0f;
+        float v0 = simd_sum(acc0_m[k]);
+        if (lane == 0u) { outv[sl[k] * pc.n_rows + row] = (rw_lo != 0u) ? (v0 * rw_k) : v0; }
+        if (ROWS_PER_SG >= 2u) {
+            float v1 = simd_sum(acc1_m[k]);
+            if (lane == 0u && (row + 1u) < pc.n_rows) {
+                outv[sl[k] * pc.n_rows + row + 1u] = (rw_lo != 0u) ? (v1 * rw_k) : v1;
+            }
+        }
+        if (ROWS_PER_SG >= 4u) {
+            float v2 = simd_sum(acc2_m[k]);
+            float v3 = simd_sum(acc3_m[k]);
+            if (lane == 0u) {
+                if ((row + 2u) < pc.n_rows) { outv[sl[k] * pc.n_rows + row + 2u] = (rw_lo != 0u) ? (v2 * rw_k) : v2; }
+                if ((row + 3u) < pc.n_rows) { outv[sl[k] * pc.n_rows + row + 3u] = (rw_lo != 0u) ? (v3 * rw_k) : v3; }
+            }
+        }
+    }
+    return;
+#else
+
     constexpr uint K_WORDS_HALF = SPEC_2 != 0u ? SPEC_2 * 64u : (FMT == 3u) ? 1024u : (M >= 2u) ? 2048u : 1024u;
     constexpr uint K_WORDS_I8   = (SPEC_2 != 0u) ? 0u : ((FMT == 3u) ? 1024u : 2048u);
     constexpr uint SB_STRIDE    = 17u;
@@ -203,11 +724,7 @@ kernel void main0(
     threadgroup half2 sh_af[(K_WORDS_HALF >> 3u) * SB_STRIDE];
     threadgroup float sh_sa[SPEC_2 != 0u ? SPEC_2 * 8u : 256u];
     threadgroup int*  sh_ai8 = reinterpret_cast<threadgroup int*>(sh_af);
-#elif SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u
-    // Pure-int8 SLM (9.0 KiB total -> 3 WGs/core on Apple M4; covers cnt*K <= 8192!)
-    threadgroup int   sh_ai8[2048];
-    threadgroup float sh_sa[256];
-#elif SPEC_0 == 3u || SPEC_0 == 4u || SPEC_0 == 6u || SPEC_0 == 7u || SPEC_0 == 11u || SPEC_0 == 12u
+#elif SPEC_0 == 3u || SPEC_0 == 4u || SPEC_0 == 6u || SPEC_0 == 7u || SPEC_0 == 12u
     threadgroup half2 sh_af[(K_WORDS_HALF >> 3u) * SB_STRIDE];
     threadgroup float sh_sa[SPEC_2 != 0u ? SPEC_2 * 8u : 256u];
     threadgroup int*  sh_ai8 = reinterpret_cast<threadgroup int*>(sh_af);
@@ -254,22 +771,6 @@ kernel void main0(
     uint k_sc  = (FMT == 0u || FMT == 1u || FMT == 5u || FMT == 10u || FMT == 11u || FMT == 12u || FMT >= 19u)
         ? pc.n_blocks        : (pc.n_blocks * 8u);
     if (SPEC_2 != 0u) { k_u32 = SPEC_2 * 64u; k_sc = SPEC_2 * 8u; }
-#if SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u
-    bool use_sh_i8 = (cnt * k_u32 <= 2048u) && (cnt * k_sc <= 256u);
-    if (use_sh_i8) {
-        for (uint k = 0u; k < cnt; ++k) {
-            uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
-            uint aok = ask * pc.act_stride_u32;
-            uint sok = ask * pc.sa_stride;
-            for (uint i = tid; i < k_u32; i += WG) sh_ai8[k * k_u32 + i] = act[aok + i];
-            for (uint i = tid; i < k_sc;  i += WG) sh_sa[k * k_sc + i]   = asc[sok + i];
-        }
-    }
-    bool use_sh = false;
-    bool use_sh_multi = false;
-    (void)use_sh;
-    (void)use_sh_multi;
-#else
     bool use_sh       = (cnt == 1u) && (k_u32 <= K_WORDS_HALF);
     bool use_sh_multi = (cnt > 1u)  && (cnt * k_u32 <= K_WORDS_HALF);
     bool use_sh_i8    = (cnt > 1u)  && (!use_sh_multi) && (cnt * k_u32 <= K_WORDS_I8);
@@ -320,27 +821,15 @@ kernel void main0(
             for (uint i = tid; i < k_sc;  i += 256u) sh_sa[k * k_sc + i]   = asc[sok + i];
         }
     }
-#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-    constexpr bool DO_TWO = true;
-#else
-    constexpr bool DO_TWO = false;
-#endif
-    uint row = DO_TWO ? ((wg_id.x * (WG / 32u) + sg_id) * 2u) : (wg_id.x * (WG / 32u) + sg_id);
+    uint row = wg_id.x * (WG / 32u) + sg_id;
     bool row_valid = (row < pc.n_rows);
-    bool has1 = DO_TWO && ((row + 1u) < pc.n_rows);
-    uint total_row  = row_valid ? (eid * pc.n_rows + row) : 0u;
-    uint total_row1 = has1 ? (total_row + 1u) : total_row;
-    (void)total_row1;
+    uint total_row = row_valid ? (eid * pc.n_rows + row) : 0u;
     if (!row_valid && !(M >= 4u && (FMT == 2u || FMT == 8u || FMT == 13u || FMT == 15u || FMT == 16u))) return;
 
-    if (cnt == 1u && (FMT <= 7u || FMT == 10u)) {
+    if (cnt == 1u && FMT <= 7u) {
         float acc = 0.0f;
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-        float acc1 = 0.0f;
-#endif
 #if SPEC_0 == 2u
         uint sub16 = lane & 15u, ib = sub16 >> 1u, h = sub16 & 1u, lb2 = lane >> 4u;
         uint cbase = total_row * pc.n_blocks * 32u;
@@ -444,38 +933,6 @@ kernel void main0(
                 }
             }
         }
-#elif SPEC_0 == 5u
-        uint lb = lane >> 2u, sub = lane & 3u;
-        uint cbase  = total_row  * pc.n_blocks * 8u, cbase1 = total_row1 * pc.n_blocks * 8u;
-        uint pbase  = total_row  * pc.n_blocks,      pbase1 = total_row1 * pc.n_blocks;
-        for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-            uint blk = base + lb;
-            if (blk < pc.n_blocks) {
-                int2 av = use_sh_i8
-                    ? *reinterpret_cast<threadgroup const int2*>(sh_ai8 + blk * 8u + sub * 2u)
-                    : *reinterpret_cast<device const int2*>(act + ao0 + blk * 8u + sub * 2u);
-                float sa = use_sh_i8 ? sh_sa[blk] : asc[so0 + blk];
-                float4 a0 = float4(as_type<char4>(av.x)), a1 = float4(as_type<char4>(av.y));
-
-                uint2 qw = *reinterpret_cast<device const uint2*>(codes + cbase + blk * 8u + sub * 2u);
-                uint pidx = pbase + blk;
-                half2 ph = as_type<half2>(params[pidx >> 1u]);
-                float d = float(((pidx & 1u) == 0u) ? ph.x : ph.y);
-                float4 p = fma(float4(as_type<char4>(qw.y)), a1, float4(as_type<char4>(qw.x)) * a0);
-                acc = fma(d * sa, (p.x + p.y) + (p.z + p.w), acc);
-
-#if SPEC_4 != 0u
-                if (has1) {
-                    uint2 qw1 = *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 8u + sub * 2u);
-                    uint pidx1 = pbase1 + blk;
-                    half2 ph1 = as_type<half2>(params[pidx1 >> 1u]);
-                    float d1 = float(((pidx1 & 1u) == 0u) ? ph1.x : ph1.y);
-                    float4 p1 = fma(float4(as_type<char4>(qw1.y)), a1, float4(as_type<char4>(qw1.x)) * a0);
-                    acc1 = fma(d1 * sa, (p1.x + p1.y) + (p1.z + p1.w), acc1);
-                }
-#endif
-            }
-        }
 #elif SPEC_0 == 6u
         uint sub16 = lane & 15u, half128 = sub16 >> 3u, l8 = sub16 & 7u, h16 = l8 >> 2u, lb2 = lane >> 4u;
         uint cbase_u32 = total_row * pc.n_blocks * 48u;
@@ -518,80 +975,6 @@ kernel void main0(
                 }
             }
         }
-#elif SPEC_0 == 0u
-        uint lb = lane >> 2u, sub = lane & 3u;
-        uint cbase  = total_row  * pc.n_blocks * 4u, cbase1 = total_row1 * pc.n_blocks * 4u;
-        uint pbase  = total_row  * pc.n_blocks * 6u, pbase1 = total_row1 * pc.n_blocks * 6u;
-        device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
-        for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-            uint blk = base + lb;
-            if (blk < pc.n_blocks) {
-                int a0 = use_sh_i8 ? sh_ai8[blk * 8u + sub]      : act[ao0 + blk * 8u + sub];
-                int a1 = use_sh_i8 ? sh_ai8[blk * 8u + 4u + sub] : act[ao0 + blk * 8u + 4u + sub];
-                float sa = use_sh_i8 ? sh_sa[blk] : asc[so0 + blk];
-                float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
-
-                device const ushort* pu = reinterpret_cast<device const ushort*>(params8 + pbase + blk * 6u);
-                float d = float(as_type<half>(pu[0]));
-                uint qh = uint(pu[1]) | (uint(pu[2]) << 16u);
-                uint vui = codes[cbase + blk * 4u + sub];
-                uint qh_lo = (qh >> (sub * 4u)) & 0xFu, qh_hi = (qh >> (16u + sub * 4u)) & 0xFu;
-                uint h0 = (qh_lo * 0x02040810u) & 0x10101010u;
-                uint h1 = (qh_hi * 0x02040810u) & 0x10101010u;
-                float4 wl = float4(as_type<uchar4>((vui & 0x0F0F0F0Fu) | h0)) - 16.0f;
-                float4 wh = float4(as_type<uchar4>(((vui >> 4u) & 0x0F0F0F0Fu) | h1)) - 16.0f;
-                float4 p = fma(wh, ah, wl * al);
-                acc = fma(sa * d, (p.x + p.y) + (p.z + p.w), acc);
-
-#if SPEC_4 != 0u
-                if (has1) {
-                    device const ushort* pu1 = reinterpret_cast<device const ushort*>(params8 + pbase1 + blk * 6u);
-                    float d1 = float(as_type<half>(pu1[0]));
-                    uint qh1 = uint(pu1[1]) | (uint(pu1[2]) << 16u);
-                    uint vui1 = codes[cbase1 + blk * 4u + sub];
-                    uint qh1_lo = (qh1 >> (sub * 4u)) & 0xFu, qh1_hi = (qh1 >> (16u + sub * 4u)) & 0xFu;
-                    uint h10 = (qh1_lo * 0x02040810u) & 0x10101010u;
-                    uint h11 = (qh1_hi * 0x02040810u) & 0x10101010u;
-                    float4 wl1 = float4(as_type<uchar4>((vui1 & 0x0F0F0F0Fu) | h10)) - 16.0f;
-                    float4 wh1 = float4(as_type<uchar4>(((vui1 >> 4u) & 0x0F0F0F0Fu) | h11)) - 16.0f;
-                    float4 p1 = fma(wh1, ah, wl1 * al);
-                    acc1 = fma(sa * d1, (p1.x + p1.y) + (p1.z + p1.w), acc1);
-                }
-#endif
-            }
-        }
-#elif SPEC_0 == 10u
-        uint lb = lane >> 2u, sub = lane & 3u;
-        uint cbase  = total_row  * pc.n_blocks * 4u, cbase1  = total_row1 * pc.n_blocks * 4u;
-        uint pbase_h = total_row * pc.n_blocks,      pbase_h1 = total_row1 * pc.n_blocks;
-        device const half* params_h = reinterpret_cast<device const half*>(params);
-        for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-            uint blk = base + lb;
-            if (blk < pc.n_blocks) {
-                int a0 = use_sh_i8 ? sh_ai8[blk * 8u + sub]      : act[ao0 + blk * 8u + sub];
-                int a1 = use_sh_i8 ? sh_ai8[blk * 8u + 4u + sub] : act[ao0 + blk * 8u + 4u + sub];
-                float sa = use_sh_i8 ? sh_sa[blk] : asc[so0 + blk];
-                float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
-
-                float d = float(params_h[pbase_h + blk]);
-                uint vui = codes[cbase + blk * 4u + sub];
-                float4 wl = float4(as_type<uchar4>(vui & 0x0F0F0F0Fu)) - 8.0f;
-                float4 wh = float4(as_type<uchar4>((vui >> 4u) & 0x0F0F0F0Fu)) - 8.0f;
-                float4 p = fma(wh, ah, wl * al);
-                acc = fma(sa * d, (p.x + p.y) + (p.z + p.w), acc);
-
-#if SPEC_4 != 0u
-                if (has1) {
-                    float d1 = float(params_h[pbase_h1 + blk]);
-                    uint vui1 = codes[cbase1 + blk * 4u + sub];
-                    float4 wl1 = float4(as_type<uchar4>(vui1 & 0x0F0F0F0Fu)) - 8.0f;
-                    float4 wh1 = float4(as_type<uchar4>((vui1 >> 4u) & 0x0F0F0F0Fu)) - 8.0f;
-                    float4 p1 = fma(wh1, ah, wl1 * al);
-                    acc1 = fma(sa * d1, (p1.x + p1.y) + (p1.z + p1.w), acc1);
-                }
-#endif
-            }
-        }
 #elif SPEC_0 == 1u
         uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks * 2u;
         for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
@@ -632,36 +1015,21 @@ kernel void main0(
 #endif
         if (!row_valid) return;
         acc = simd_sum(acc);
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-        float acc1_s = has1 ? simd_sum(acc1) : 0.0f;
-#endif
         if (lane == 0u) {
             if (rw_lo != 0u) acc *= rwb[sl[0]];
             outv[sl[0] * pc.n_rows + row] = acc;
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-            if (has1) {
-                if (rw_lo != 0u) acc1_s *= rwb[sl[0]];
-                outv[sl[0] * pc.n_rows + row + 1u] = acc1_s;
-            }
-#endif
         }
         return;
     }
 
     uint ao[M], so[M];
     float acc_m[M];
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-    float acc1_m[M];
-#endif
     #pragma unroll
     for (uint k = 0u; k < M; ++k) {
         uint ask = (act_ov != 0u) ? (act_ov - 1u) : ((rw_lo == 0u) ? (sl[k] >> 3u) : sl[k]);
         ao[k] = ask * pc.act_stride_u32;
         so[k] = ask * pc.sa_stride;
         acc_m[k] = 0.0f;
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-        acc1_m[k] = 0.0f;
-#endif
     }
 
 #if SPEC_0 == 2u
@@ -841,56 +1209,6 @@ kernel void main0(
             }
         }
     }
-#elif SPEC_0 == 0u
-    uint lb = lane >> 2u, sub = lane & 3u;
-    uint cbase  = total_row  * pc.n_blocks * 4u, cbase1 = total_row1 * pc.n_blocks * 4u;
-    uint pbase  = total_row  * pc.n_blocks * 6u, pbase1 = total_row1 * pc.n_blocks * 6u;
-    device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
-    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            device const ushort* pu = reinterpret_cast<device const ushort*>(params8 + pbase + blk * 6u);
-            float d = float(as_type<half>(pu[0]));
-            uint qh = uint(pu[1]) | (uint(pu[2]) << 16u);
-            uint vui = codes[cbase + blk * 4u + sub];
-            uint qh_lo = (qh >> (sub * 4u)) & 0xFu, qh_hi = (qh >> (16u + sub * 4u)) & 0xFu;
-            uint h0 = (qh_lo * 0x02040810u) & 0x10101010u;
-            uint h1 = (qh_hi * 0x02040810u) & 0x10101010u;
-            float4 wl = float4(as_type<uchar4>((vui & 0x0F0F0F0Fu) | h0)) - 16.0f;
-            float4 wh = float4(as_type<uchar4>(((vui >> 4u) & 0x0F0F0F0Fu) | h1)) - 16.0f;
-
-#if SPEC_4 != 0u
-            float d1 = 0.0f;
-            float4 wl1 = float4(0.0f), wh1 = float4(0.0f);
-            if (has1) {
-                device const ushort* pu1 = reinterpret_cast<device const ushort*>(params8 + pbase1 + blk * 6u);
-                d1 = float(as_type<half>(pu1[0]));
-                uint qh1 = uint(pu1[1]) | (uint(pu1[2]) << 16u);
-                uint vui1 = codes[cbase1 + blk * 4u + sub];
-                uint qh1_lo = (qh1 >> (sub * 4u)) & 0xFu, qh1_hi = (qh1 >> (16u + sub * 4u)) & 0xFu;
-                uint h10 = (qh1_lo * 0x02040810u) & 0x10101010u;
-                uint h11 = (qh1_hi * 0x02040810u) & 0x10101010u;
-                wl1 = float4(as_type<uchar4>((vui1 & 0x0F0F0F0Fu) | h10)) - 16.0f;
-                wh1 = float4(as_type<uchar4>(((vui1 >> 4u) & 0x0F0F0F0Fu) | h11)) - 16.0f;
-            }
-#endif
-
-            for (uint k = 0u; k < cnt; ++k) {
-                int a0 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + sub]      : act[ao[k] + blk * 8u + sub];
-                int a1 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + 4u + sub] : act[ao[k] + blk * 8u + 4u + sub];
-                float sa = use_sh_i8 ? sh_sa[k * k_sc + blk] : asc[so[k] + blk];
-                float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
-                float4 p = fma(wh, ah, wl * al);
-                acc_m[k] = fma(sa * d, (p.x + p.y) + (p.z + p.w), acc_m[k]);
-#if SPEC_4 != 0u
-                if (has1) {
-                    float4 p1 = fma(wh1, ah, wl1 * al);
-                    acc1_m[k] = fma(sa * d1, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[k]);
-                }
-#endif
-            }
-        }
-    }
 #elif SPEC_0 == 1u
     uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks * 2u;
     for (uint blk = lane; blk < pc.n_blocks; blk += 32u) {
@@ -908,49 +1226,6 @@ kernel void main0(
             }
         }
         for (uint k = 0u; k < cnt; ++k) acc_m[k] += asc[so[k] + blk] * d * dm[k];
-    }
-#elif SPEC_0 == 5u
-    uint lb = lane >> 2u, sub = lane & 3u;
-    uint cbase  = total_row  * pc.n_blocks * 8u, cbase1 = total_row1 * pc.n_blocks * 8u;
-    uint pbase  = total_row  * pc.n_blocks,      pbase1 = total_row1 * pc.n_blocks;
-    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            uint2 qw = *reinterpret_cast<device const uint2*>(codes + cbase + blk * 8u + sub * 2u);
-            uint pidx = pbase + blk;
-            half2 ph = as_type<half2>(params[pidx >> 1u]);
-            float d = float(((pidx & 1u) == 0u) ? ph.x : ph.y);
-            float4 w0 = float4(as_type<char4>(qw.x)), w1 = float4(as_type<char4>(qw.y));
-
-#if SPEC_4 != 0u
-            float d1 = 0.0f;
-            float4 w10 = float4(0.0f), w11 = float4(0.0f);
-            if (has1) {
-                uint2 qw1 = *reinterpret_cast<device const uint2*>(codes + cbase1 + blk * 8u + sub * 2u);
-                uint pidx1 = pbase1 + blk;
-                half2 ph1 = as_type<half2>(params[pidx1 >> 1u]);
-                d1 = float(((pidx1 & 1u) == 0u) ? ph1.x : ph1.y);
-                w10 = float4(as_type<char4>(qw1.x));
-                w11 = float4(as_type<char4>(qw1.y));
-            }
-#endif
-
-            for (uint k = 0u; k < cnt; ++k) {
-                int2 av = use_sh_i8
-                    ? *reinterpret_cast<threadgroup const int2*>(sh_ai8 + k * k_u32 + blk * 8u + sub * 2u)
-                    : *reinterpret_cast<device const int2*>(act + ao[k] + blk * 8u + sub * 2u);
-                float sa = use_sh_i8 ? sh_sa[k * k_sc + blk] : asc[so[k] + blk];
-                float4 a0 = float4(as_type<char4>(av.x)), a1 = float4(as_type<char4>(av.y));
-                float4 p = fma(w1, a1, w0 * a0);
-                acc_m[k] = fma(d * sa, (p.x + p.y) + (p.z + p.w), acc_m[k]);
-#if SPEC_4 != 0u
-                if (has1) {
-                    float4 p1 = fma(w11, a1, w10 * a0);
-                    acc1_m[k] = fma(d1 * sa, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[k]);
-                }
-#endif
-            }
-        }
     }
 #elif SPEC_0 == 6u
     uint sub16 = lane & 15u, half128 = sub16 >> 3u, l8 = sub16 & 7u, h16 = l8 >> 2u, lb2 = lane >> 4u;
@@ -1112,92 +1387,6 @@ kernel void main0(
                     db += dot4_u8_i8(w1, a1); hb_s += sum4_i8(a1);
                 }
                 acc_m[k] += asc[so[k] + sb_idx] * (dl0 * (da - 4.0f * float(ha)) + dl1 * (db - 4.0f * float(hb_s)));
-            }
-        }
-    }
-#elif SPEC_0 == 10u
-    // FMT == 10u: Q4_0 (16B codes + 2B params); 4 lanes/block + sh_ai8 SRAM + TWO_ROWS!
-    uint lb = lane >> 2u, sub = lane & 3u;
-    uint cbase  = total_row  * pc.n_blocks * 4u, cbase1  = total_row1 * pc.n_blocks * 4u;
-    uint pbase_h = total_row * pc.n_blocks,      pbase_h1 = total_row1 * pc.n_blocks;
-    device const half* params_h = reinterpret_cast<device const half*>(params);
-    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            float d = float(params_h[pbase_h + blk]);
-            uint vui = codes[cbase + blk * 4u + sub];
-            float4 wl = float4(as_type<uchar4>(vui & 0x0F0F0F0Fu)) - 8.0f;
-            float4 wh = float4(as_type<uchar4>((vui >> 4u) & 0x0F0F0F0Fu)) - 8.0f;
-
-#if SPEC_4 != 0u
-            float d1 = 0.0f;
-            float4 wl1 = float4(0.0f), wh1 = float4(0.0f);
-            if (has1) {
-                d1 = float(params_h[pbase_h1 + blk]);
-                uint vui1 = codes[cbase1 + blk * 4u + sub];
-                wl1 = float4(as_type<uchar4>(vui1 & 0x0F0F0F0Fu)) - 8.0f;
-                wh1 = float4(as_type<uchar4>((vui1 >> 4u) & 0x0F0F0F0Fu)) - 8.0f;
-            }
-#endif
-
-            for (uint k = 0u; k < cnt; ++k) {
-                int a0 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + sub]      : act[ao[k] + blk * 8u + sub];
-                int a1 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + 4u + sub] : act[ao[k] + blk * 8u + 4u + sub];
-                float sa = use_sh_i8 ? sh_sa[k * k_sc + blk] : asc[so[k] + blk];
-                float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
-                float4 p = fma(wh, ah, wl * al);
-                acc_m[k] = fma(sa * d, (p.x + p.y) + (p.z + p.w), acc_m[k]);
-#if SPEC_4 != 0u
-                if (has1) {
-                    float4 p1 = fma(wh1, ah, wl1 * al);
-                    acc1_m[k] = fma(sa * d1, (p1.x + p1.y) + (p1.z + p1.w), acc1_m[k]);
-                }
-#endif
-            }
-        }
-    }
-#elif SPEC_0 == 11u
-    // FMT == 11u: Q4_1 (16B codes + 4B params); 4 lanes/block + sh_af SRAM!
-    constexpr uint PB = 4u;
-    uint lb = lane >> 2u, sub = lane & 3u;
-    uint cbase = total_row * pc.n_blocks * 4u, pbase = total_row * pc.n_blocks * PB;
-    device const uchar* params8 = reinterpret_cast<device const uchar*>(params);
-    for (uint base = 0u; base < pc.n_blocks; base += 8u) {
-        uint blk = base + lb;
-        if (blk < pc.n_blocks) {
-            device const half* ph = reinterpret_cast<device const half*>(params8 + pbase + blk * PB);
-            float d = float(ph[0]);
-            float m_val = float(ph[1]);
-            uint vui = codes[cbase + blk * 4u + sub];
-            float4 wl = float4(as_type<uchar4>(vui & 0x0F0F0F0Fu));
-            float4 wh = float4(as_type<uchar4>((vui >> 4u) & 0x0F0F0F0Fu));
-            if (use_sh) {
-                uint a2 = blk * SB_STRIDE + sub * 2u;
-                float4 al = float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
-                float4 ah = float4(half4(sh_af[a2 + 8u], sh_af[a2 + 9u]));
-                float4 p = fma(wh, ah, wl * al);
-                float4 s = al + ah;
-                acc_m[0] = fma(sh_sa[blk], d * ((p.x + p.y) + (p.z + p.w)) + m_val * ((s.x + s.y) + (s.z + s.w)), acc_m[0]);
-            } else if (use_sh_multi) {
-                for (uint k = 0u; k < cnt; ++k) {
-                    uint sb_k = k * k_sc + blk;
-                    uint a2 = sb_k * SB_STRIDE + sub * 2u;
-                    float4 al = float4(half4(sh_af[a2 + 0u], sh_af[a2 + 1u]));
-                    float4 ah = float4(half4(sh_af[a2 + 8u], sh_af[a2 + 9u]));
-                    float4 p = fma(wh, ah, wl * al);
-                    float4 s = al + ah;
-                    acc_m[k] = fma(sh_sa[sb_k], d * ((p.x + p.y) + (p.z + p.w)) + m_val * ((s.x + s.y) + (s.z + s.w)), acc_m[k]);
-                }
-            } else {
-                for (uint k = 0u; k < cnt; ++k) {
-                    int a0 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + sub]      : act[ao[k] + blk * 8u + sub];
-                    int a1 = use_sh_i8 ? sh_ai8[k * k_u32 + blk * 8u + 4u + sub] : act[ao[k] + blk * 8u + 4u + sub];
-                    float sa = use_sh_i8 ? sh_sa[k * k_sc + blk] : asc[so[k] + blk];
-                    float4 al = float4(as_type<char4>(a0)), ah = float4(as_type<char4>(a1));
-                    float4 p = fma(wh, ah, wl * al);
-                    float4 s = al + ah;
-                    acc_m[k] = fma(sa, d * ((p.x + p.y) + (p.z + p.w)) + m_val * ((s.x + s.y) + (s.z + s.w)), acc_m[k]);
-                }
             }
         }
     }
@@ -1485,18 +1674,10 @@ kernel void main0(
     if (!row_valid) return;
     for (uint k = 0u; k < cnt; ++k) {
         float v = simd_sum(acc_m[k]);
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-        float v1 = has1 ? simd_sum(acc1_m[k]) : 0.0f;
-#endif
         if (lane == 0u) {
             if (rw_lo != 0u) v *= rwb[sl[k]];
             outv[sl[k] * pc.n_rows + row] = v;
-#if SPEC_4 != 0u && (SPEC_0 == 0u || SPEC_0 == 5u || SPEC_0 == 10u)
-            if (has1) {
-                if (rw_lo != 0u) v1 *= rwb[sl[k]];
-                outv[sl[k] * pc.n_rows + row + 1u] = v1;
-            }
-#endif
         }
     }
+#endif
 }

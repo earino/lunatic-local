@@ -432,3 +432,53 @@ fn gemv_id_misc_opt_formats_dedup_batches_match_cpu() {
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn gemv_kq_two_rows_parity() {
+    use kernels::inkling::pipe_kq_contig_m_spec_rows;
+
+    let Some(gpu) = try_gpu() else { return };
+
+    // gemv_kq Q4_K / Q5_K TWO_ROWS + inline sh_sum (odd rows=513, K=7680, M=1 & M=2)
+    for canon in [Canonical::Q4K, Canonical::Q5K] {
+        let rows = 513usize;
+        let k = 7680usize;
+        let nb = k / 256;
+        let bb = canon.block_bytes() as usize;
+        let mut raw = det_bytes(rows * nb * bb, 0x8888 + (canon as u64) * 31);
+        sanitize_halves(&mut raw);
+        let (codes, params) = split_streams(canon, &raw);
+        let bc = buf_bytes(&gpu, &codes);
+        let bp = buf_bytes(&gpu, &params);
+        for &m in &[1usize, 2usize] {
+            let xs = make_acts(m, k, m + 99);
+            let (q8, sa) = pack_q8_batch(&xs);
+            let bq = buf_bytes(&gpu, bytemuck::cast_slice(&q8));
+            let bs = buf_f32(&gpu, &sa);
+            let bo1 = buf_f32(&gpu, &vec![0.0; m * rows]);
+            let bo2 = buf_f32(&gpu, &vec![0.0; m * rows]);
+
+            let p1 = pipe_kq_contig_m_spec_rows(&gpu, canon, m as u32, 0, false, &bc, &bp, &bq, &bs, &bo1).unwrap();
+            let p2 = pipe_kq_contig_m_spec_rows(&gpu, canon, m as u32, 0, true, &bc, &bp, &bq, &bs, &bo2).unwrap();
+            let pc = PcL4t { n_rows: rows as u32, n_blocks: nb as u32 };
+            gpu.run_items(
+                &[
+                    Item::Dispatch(&p1, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(8)),
+                    Item::Dispatch(&p2, bytemuck::bytes_of(&pc), (rows as u32).div_ceil(16)),
+                ],
+                1,
+            )
+            .unwrap();
+            let g1 = read_f32(&gpu, &bo1, m * rows);
+            let g2 = read_f32(&gpu, &bo2, m * rows);
+            for (i, (a, b)) in g1.iter().zip(&g2).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "KQ TWO_ROWS bit mismatch idx={i} {canon:?} M={m}: {a} vs {b}");
+            }
+            for tok in 0..m {
+                let want = gemv_ref(canon, &codes, &params, rows as u64, k as u64, &xs[tok]);
+                assert_rel_close(&g2[tok * rows..(tok + 1) * rows], &want, 1e-4, &format!("gemv_kq TWO_ROWS {canon:?} M={m} tok={tok}"));
+            }
+        }
+    }
+}

@@ -336,7 +336,9 @@ kernel void main0(
                     sh_B[t] = b1f[xbc_base + d_inner + g_idx * 128u + t];
                     sh_C[t] = b1f[xbc_base + d_inner + G * 128u + g_idx * 128u + t];
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tok + 1u < t_end) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
 
                 if (p_ok) {
                     uint z_base = tok * d_in;
@@ -357,7 +359,9 @@ kernel void main0(
                         *reinterpret_cast<device float4*>(b3f + d0_off + lane * 4u) = stv;
                     }
                 }
-                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (tok + 1u < t_end) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
             }
 
             if (p_ok && ring_save == 0u && dst_mode < 4u) {
@@ -414,7 +418,11 @@ kernel void main0(
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tok + 1u < t_end) {
+                if (tok + 1u < t_end) {
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
         }
 
         if (p_ok && ring_save == 0u && dst_mode < 4u) {
@@ -439,28 +447,66 @@ kernel void main0(
         uint base = tok * d_inner + grp * g_dim;
         uint wbase = grp * g_dim;
 
-        float ss = 0.0f;
-        for (uint i = t; i < g_dim; i += 256u) { float v = b0f[base + i]; ss += v * v; }
-        ss = warp_sum(ss);
-        if (lane == 0u) { sm0[warp] = ss; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sc = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(g_dim) + pc.f0);
-
-        if (pc.a2 != 0u) {
-            uint n2 = g_dim >> 1u;
-            uint obase = (tok * d_inner + grp * g_dim) >> 1u;
-            for (uint p = t; p < n2; p += 256u) {
-                uint i = p * 2u;
-                b2u[obase + p] = pack_f16x2(b0f[base + i] * sc * b1f[wbase + i], b0f[base + i + 1u] * sc * b1f[wbase + i + 1u]);
+        if (g_dim <= 1024u) {
+            float vals[4];
+            float ss = 0.0f;
+            #pragma unroll
+            for (uint k = 0u; k < 4u; ++k) {
+                uint i = t + k * 256u;
+                float v = (i < g_dim) ? b0f[base + i] : 0.0f;
+                vals[k] = v;
+                ss += v * v;
             }
-        }
-        if (pc.a3 != 0u) {
-            uint n_grp32 = g_dim >> 5u;
-            uint qblk0 = base >> 5u;
-            for (uint g = warp; g < n_grp32; g += 8u) {
-                uint i = g * 32u + lane;
-                float y = b0f[base + i] * sc * b1f[wbase + i];
-                quant_store_q8(y, qblk0 + g, lane, b3u, b4f);
+            ss = warp_sum(ss);
+            if (lane == 0u) { sm0[warp] = ss; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sc = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(g_dim) + pc.f0);
+
+            if (pc.a2 != 0u) {
+                uint n2 = g_dim >> 1u;
+                uint obase = (tok * d_inner + grp * g_dim) >> 1u;
+                for (uint p = t; p < n2; p += 256u) {
+                    uint i = p * 2u;
+                    b2u[obase + p] = pack_f16x2(b0f[base + i] * sc * b1f[wbase + i], b0f[base + i + 1u] * sc * b1f[wbase + i + 1u]);
+                }
+            }
+            if (pc.a3 != 0u) {
+                uint n_grp32 = g_dim >> 5u;
+                uint qblk0 = base >> 5u;
+                #pragma unroll
+                for (uint k = 0u; k < 4u; ++k) {
+                    uint g = warp + k * 8u;
+                    if (g < n_grp32) {
+                        uint i = t + k * 256u;
+                        float y = vals[k] * sc * b1f[wbase + i];
+                        quant_store_q8(y, qblk0 + g, lane, b3u, b4f);
+                    }
+                }
+            }
+        } else {
+            float ss = 0.0f;
+            for (uint i = t; i < g_dim; i += 256u) { float v = b0f[base + i]; ss += v * v; }
+            ss = warp_sum(ss);
+            if (lane == 0u) { sm0[warp] = ss; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sc = rsqrt((sm0[0]+sm0[1]+sm0[2]+sm0[3]+sm0[4]+sm0[5]+sm0[6]+sm0[7]) / float(g_dim) + pc.f0);
+
+            if (pc.a2 != 0u) {
+                uint n2 = g_dim >> 1u;
+                uint obase = (tok * d_inner + grp * g_dim) >> 1u;
+                for (uint p = t; p < n2; p += 256u) {
+                    uint i = p * 2u;
+                    b2u[obase + p] = pack_f16x2(b0f[base + i] * sc * b1f[wbase + i], b0f[base + i + 1u] * sc * b1f[wbase + i + 1u]);
+                }
+            }
+            if (pc.a3 != 0u) {
+                uint n_grp32 = g_dim >> 5u;
+                uint qblk0 = base >> 5u;
+                for (uint g = warp; g < n_grp32; g += 8u) {
+                    uint i = g * 32u + lane;
+                    float y = b0f[base + i] * sc * b1f[wbase + i];
+                    quant_store_q8(y, qblk0 + g, lane, b3u, b4f);
+                }
             }
         }
         return;
