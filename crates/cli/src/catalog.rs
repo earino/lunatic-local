@@ -650,6 +650,134 @@ pub const MODELS: &[ModelSpec] = &[
             },
         ],
     },
+    ModelSpec {
+        id: "nemotron-35-lightning-30b-a3b",
+        name: "Nemotron-3.5-Lightning-30B-A3B",
+        kind: ModelKind::Llm,
+        arch: "nemotron_h_moe",
+        params: "30B MoE (3B active)",
+        kv_bytes_per_tok: 24_576.0,
+        state_bytes_per_slot: 241_172_480.0,
+        fixed_gib: 0.70,
+        replicated_weight_frac: 0.12,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Mamba-2 + NoPE GQA, inline/external MTP, eval_logits_batch",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M",
+                weights_gib: 22.5,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "default fast 4-bit with inline MTP",
+            },
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 30.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "near-lossless 8-bit",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "nemotron-3-nano-4b",
+        name: "Nemotron-3-Nano-4B",
+        kind: ModelKind::Llm,
+        arch: "nemotron_h",
+        params: "4B hybrid Mamba-2",
+        kv_bytes_per_tok: 8_192.0,
+        state_bytes_per_slot: 146_800_640.0,
+        fixed_gib: 0.48,
+        replicated_weight_frac: 0.15,
+        supports_vision: false,
+        supports_tp: false,
+        features: "Mamba-2 + NoPE GQA + ReLU2, eval_logits_batch",
+        quants: &[
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 3.9,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "near-lossless 8-bit, fits all devices",
+            },
+            QuantEntry {
+                name: "Q4_K_M",
+                weights_gib: 2.6,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "compact 4-bit",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "nemotron-35-super-120b-a12b",
+        name: "Nemotron-3.5-Super-120B-A12B",
+        kind: ModelKind::Llm,
+        arch: "nemotron_h_moe",
+        params: "120B LatentMoE (12B active)",
+        kv_bytes_per_tok: 49_152.0,
+        state_bytes_per_slot: 450_000_000.0,
+        fixed_gib: 1.20,
+        replicated_weight_frac: 0.08,
+        supports_vision: false,
+        supports_tp: false,
+        features: "LatentMoE + Mamba-2 + MTP, high-RAM UMA",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M",
+                weights_gib: 68.0,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "128+ GiB unified memory",
+            },
+            QuantEntry {
+                name: "IQ4_XS",
+                weights_gib: 62.0,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "compact 4-bit for 96+ GiB UMA",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "nemotron-35-decision-8b",
+        name: "Nemotron-3.5-Decision-8B",
+        kind: ModelKind::Llm,
+        arch: "mistral3",
+        params: "8B bidirectional encoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.65,
+        replicated_weight_frac: 0.12,
+        supports_vision: false,
+        supports_tp: false,
+        features: "decision-only (/v1/decisions, /v1/systemone), BAT=0.0",
+        quants: &[
+            QuantEntry {
+                name: "Q4_K_M",
+                weights_gib: 4.8,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "fast calibrated decision scoring",
+            },
+            QuantEntry {
+                name: "Q8_0",
+                weights_gib: 8.4,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: METAL_AND_VULKAN_HW,
+                notes: "highest Brier/accuracy 8-bit",
+            },
+        ],
+    },
     // ── ASR ─────────────────────────────────────────────────────────────────
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -998,6 +1126,8 @@ mod tests {
         assert!(text.contains("LLM Models:"));
         assert!(text.contains("ASR Models:"));
         assert!(text.contains("Qwen4-35B-A3B"));
+        assert!(text.contains("Nemotron-3.5-Lightning-30B-A3B"));
+        assert!(text.contains("Nemotron-3.5-Decision-8B"));
         assert!(text.contains("Cohere Transcribe 2.0"));
         assert!(text.contains("Whisper Large v3"));
     }
