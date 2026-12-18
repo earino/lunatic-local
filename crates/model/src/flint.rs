@@ -110,7 +110,10 @@ impl FlintConfig {
 
 /// Read an optional scalar F32 `.scale` tensor for a GGUF weight (defaults to `1.0` if absent).
 pub fn read_weight_scale_scalar(g: &Gguf, weight_name: &str) -> Result<f32> {
-    let sname = weight_name.replace(".weight", ".scale");
+    let Some(prefix) = weight_name.strip_suffix(".weight") else {
+        return Ok(1.0);
+    };
+    let sname = format!("{prefix}.scale");
     if let Some(t) = g.tensors.iter().find(|t| t.name == sname) {
         let bytes = g.tensor_bytes(&t.name)?;
         if bytes.len() >= 4 {
@@ -122,7 +125,10 @@ pub fn read_weight_scale_scalar(g: &Gguf, weight_name: &str) -> Result<f32> {
 
 /// Read an optional per-expert `[n_expert]` F32 `.scale` tensor (defaults to all `1.0`s if absent).
 pub fn read_expert_scales(g: &Gguf, weight_name: &str, n_expert: usize) -> Result<Vec<f32>> {
-    let sname = weight_name.replace(".weight", ".scale");
+    let Some(prefix) = weight_name.strip_suffix(".weight") else {
+        return Ok(vec![1.0f32; n_expert]);
+    };
+    let sname = format!("{prefix}.scale");
     if let Some(t) = g.tensors.iter().find(|t| t.name == sname) {
         let bytes = g.tensor_bytes(&t.name)?;
         let n = (bytes.len() / 4).min(n_expert);
