@@ -105,9 +105,9 @@ fn main() -> Result<()> {
         ctx,
         ext_mtp.as_ref().map(|(mg, msc)| (mg, msc)),
     )?;
-    let use_mtp = !no_mtp && rt.has_mtp();
+    let use_spec = !no_mtp;
     println!(
-        "Loaded {} (arch={}, trunk={}L, mamba={}, attn={}, moe={}, latent={}, mtp={} [{use_mtp}]) in {:.2}s | {}",
+        "Loaded {} (arch={}, trunk={}L, mamba={}, attn={}, moe={}, latent={}, mtp={} [spec={use_spec}]) in {:.2}s | {}",
         model_path.file_name().and_then(|s| s.to_str()).unwrap_or("model"),
         cfg.arch,
         cfg.n_trunk_layers,
@@ -243,7 +243,7 @@ fn main() -> Result<()> {
 
         // Warmup
         rt.reset_state(&gpu)?;
-        let _ = rt.generate_stream(&gpu, &ids[..ids.len().min(16)], 4, use_mtp, None, &mut |_| true)?;
+        let _ = rt.generate_stream(&gpu, &ids[..ids.len().min(16)], 4, use_spec, None, &mut |_| true)?;
 
         // Measure pure prefill latency (`pp`)
         rt.reset_state(&gpu)?;
@@ -256,7 +256,7 @@ fn main() -> Result<()> {
         let mut out_ids = Vec::with_capacity(n_gen);
         let mut first_at: Option<Instant> = None;
         let t_tot0 = Instant::now();
-        let (emitted, _) = rt.generate_stream(&gpu, &ids, n_gen, use_mtp, None, &mut |t| {
+        let (emitted, _) = rt.generate_stream(&gpu, &ids, n_gen, use_spec, None, &mut |t| {
             first_at.get_or_insert_with(Instant::now);
             out_ids.push(t);
             true

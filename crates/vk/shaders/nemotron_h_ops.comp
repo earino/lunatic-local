@@ -261,23 +261,28 @@ void main() {
 
         uint d_inner = pc.a0;
         uint d_in = pc.a2;
-        uint t_beg = (pc.a3 != 0u) ? 0u : b5u.u[gl_WorkGroupID.y * 2u];
-        uint t_end = (pc.a3 != 0u) ? pc.a3 : b5u.u[gl_WorkGroupID.y * 2u + 1u];
+        uint seg_beg = (pc.a3 != 0u) ? 0u : b5u.u[gl_WorkGroupID.y * 2u];
+        uint seg_end = (pc.a3 != 0u) ? pc.a3 : b5u.u[gl_WorkGroupID.y * 2u + 1u];
+        uint t_beg = seg_beg + gl_WorkGroupID.z * 32u;
+        uint t_end = min(seg_end, t_beg + 32u);
+        if (t_beg >= seg_end) { return; }
 
         uint meta = pc.a4;
         uint m_idx = meta & 0xFFu;
-        uint src_bank = (meta >> 8u) & 1u;
-        uint dst_mode = (meta >> 9u) & 3u;
-        uint pingpong = (meta >> 11u) & 1u;
-        uint n_mamba = meta >> 12u;
+        uint src_bank = (meta >> 8u) & 3u;
+        uint dst_mode = (meta >> 10u) & 7u;
+        uint ring_save = (meta >> 13u) & 1u;
+        uint bank_mask = (((meta >> 14u) & 1u) != 0u) ? 3u : 1u;
+        uint n_mamba = meta >> 15u;
 
         uint bank_stride = n_mamba * 3u * d_xbc;
         uint lyr_off = m_idx * 3u * d_xbc;
         uint src_base = src_bank * bank_stride + lyr_off;
 
-        float h0 = b3f.f[src_base + 0u * d_xbc + c];
-        float h1 = b3f.f[src_base + 1u * d_xbc + c];
-        float h2 = b3f.f[src_base + 2u * d_xbc + c];
+        uint rel = t_beg - seg_beg;
+        float h0 = (rel >= 3u) ? b0f.f[(t_beg - 3u) * d_in + d_inner + c] : b3f.f[src_base + rel * d_xbc + c];
+        float h1 = (rel >= 2u) ? b0f.f[(t_beg - 2u) * d_in + d_inner + c] : b3f.f[src_base + (rel + 1u) * d_xbc + c];
+        float h2 = (rel >= 1u) ? b0f.f[(t_beg - 1u) * d_in + d_inner + c] : b3f.f[src_base + (rel + 2u) * d_xbc + c];
 
         uint woff = c * 4u;
         float w0 = b1f.f[woff + 0u];
@@ -293,14 +298,14 @@ void main() {
             h0 = h1;
             h1 = h2;
             h2 = cur;
-            if (pingpong != 0u && dst_mode < 2u && tok == t_beg) {
-                uint d0_base = src_bank * bank_stride + lyr_off;
+            if (ring_save != 0u && dst_mode < 4u) {
+                uint d0_base = ((src_bank + (tok - t_beg)) & bank_mask) * bank_stride + lyr_off;
                 b3f.f[d0_base + 0u * d_xbc + c] = h0;
                 b3f.f[d0_base + 1u * d_xbc + c] = h1;
                 b3f.f[d0_base + 2u * d_xbc + c] = h2;
             }
         }
-        if (dst_mode < 2u && (pingpong == 0u || (t_end - t_beg) > 1u)) {
+        if (ring_save == 0u && dst_mode < 4u && t_end == seg_end) {
             uint d_base = dst_mode * bank_stride + lyr_off;
             b3f.f[d_base + 0u * d_xbc + c] = h0;
             b3f.f[d_base + 1u * d_xbc + c] = h1;
@@ -326,10 +331,11 @@ void main() {
 
         uint meta = pc.a4;
         uint m_idx = meta & 0xFFu;
-        uint src_bank = (meta >> 8u) & 1u;
-        uint dst_mode = (meta >> 9u) & 3u;
-        uint pingpong = (meta >> 11u) & 1u;
-        uint n_mamba = meta >> 12u;
+        uint src_bank = (meta >> 8u) & 3u;
+        uint dst_mode = (meta >> 10u) & 7u;
+        uint ring_save = (meta >> 13u) & 1u;
+        uint bank_mask = (((meta >> 14u) & 1u) != 0u) ? 3u : 1u;
+        uint n_mamba = meta >> 15u;
 
         uint ssm_bank_elems = n_mamba * d_inner * N;
         uint lyr_elems = m_idx * d_inner * N;
@@ -377,8 +383,8 @@ void main() {
                 if (lane == 0u) {
                     b4f.f[tok * d_inner + hp] = silu_f(zv) * y_ssm;
                 }
-                if (pingpong != 0u && dst_mode < 2u && tok == t_beg) {
-                    uint d0_off = src_bank * ssm_bank_elems + lyr_elems + hp * N;
+                if (ring_save != 0u && dst_mode < 4u) {
+                    uint d0_off = ((src_bank + (tok - t_beg)) & bank_mask) * ssm_bank_elems + lyr_elems + hp * N;
                     for (uint k = 0u; k < 4u; ++k) {
                         uint n = lane * 4u + k;
                         if (n < N) { b3f.f[d0_off + n] = st[k]; }
@@ -388,7 +394,7 @@ void main() {
             barrier();
         }
 
-        if (p_ok && dst_mode < 2u && (pingpong == 0u || (t_end - t_beg) > 1u)) {
+        if (p_ok && ring_save == 0u && dst_mode < 4u) {
             uint d_off = dst_mode * ssm_bank_elems + lyr_elems + hp * N;
             for (uint k = 0u; k < 4u; ++k) {
                 uint n = lane * 4u + k;

@@ -216,12 +216,12 @@ kernel void main0(
     }
 
     // 4: Causal Conv1D (k=4) + bias + SiLU on xBC slice of `zxBCdt` -> `xbc_out [N, d_xbc]`.
-    // Grid: (ceil(d_xbc / 256), n_segs_or_1, 1).
+    // Grid: (ceil(d_xbc / 256), n_segs_or_1, max_seg_chunks_32).
     // b0=zxBCdt [N, d_in], b1=conv_w [d_xbc, 4], b2=conv_b [d_xbc],
-    // b3=conv_state [2 * n_mamba, 3 * d_xbc], b4=xbc_out [N, d_xbc], b5=segs [n_segs, 2].
+    // b3=conv_state [n_banks * n_mamba, 3 * d_xbc], b4=xbc_out [N, d_xbc], b5=segs [n_segs, 2].
     // Push: a0=d_inner, a1=d_xbc, a2=d_in, a3=n_tok (0 => read b5[seg*2]),
-    //       a4=(mamba_idx & 0xFF) | (src_bank << 8) | (dst_mode << 9) | (pingpong << 11) | (n_mamba << 12).
-    //       dst_mode: 0=bank0, 1=bank1, 2=readonly (do not store).
+    //       a4=(m_idx & 0xFF) | (src_bank << 8) | (dst_mode << 10) | (ring_save << 13) | (is_4bank << 14) | (n_mamba << 15).
+    //       dst_mode: 0..3=bank, 4=readonly (do not store).
     if (op == NH_OP_MAMBA2_CONV_SILU) {
         uint c = wg_id.x * 256u + t;
         uint d_xbc = pc.a1;
@@ -229,23 +229,28 @@ kernel void main0(
 
         uint d_inner = pc.a0;
         uint d_in = pc.a2;
-        uint t_beg = (pc.a3 != 0u) ? 0u : b5u[wg_id.y * 2u];
-        uint t_end = (pc.a3 != 0u) ? pc.a3 : b5u[wg_id.y * 2u + 1u];
+        uint seg_beg = (pc.a3 != 0u) ? 0u : b5u[wg_id.y * 2u];
+        uint seg_end = (pc.a3 != 0u) ? pc.a3 : b5u[wg_id.y * 2u + 1u];
+        uint t_beg = seg_beg + wg_id.z * 32u;
+        uint t_end = min(seg_end, t_beg + 32u);
+        if (t_beg >= seg_end) { return; }
 
         uint meta = pc.a4;
         uint m_idx = meta & 0xFFu;
-        uint src_bank = (meta >> 8u) & 1u;
-        uint dst_mode = (meta >> 9u) & 3u;
-        uint pingpong = (meta >> 11u) & 1u;
-        uint n_mamba = meta >> 12u;
+        uint src_bank = (meta >> 8u) & 3u;
+        uint dst_mode = (meta >> 10u) & 7u;
+        uint ring_save = (meta >> 13u) & 1u;
+        uint bank_mask = (((meta >> 14u) & 1u) != 0u) ? 3u : 1u;
+        uint n_mamba = meta >> 15u;
 
         uint bank_stride = n_mamba * 3u * d_xbc;
         uint lyr_off = m_idx * 3u * d_xbc;
         uint src_base = src_bank * bank_stride + lyr_off;
 
-        float h0 = b3f[src_base + 0u * d_xbc + c];
-        float h1 = b3f[src_base + 1u * d_xbc + c];
-        float h2 = b3f[src_base + 2u * d_xbc + c];
+        uint rel = t_beg - seg_beg;
+        float h0 = (rel >= 3u) ? b0f[(t_beg - 3u) * d_in + d_inner + c] : b3f[src_base + rel * d_xbc + c];
+        float h1 = (rel >= 2u) ? b0f[(t_beg - 2u) * d_in + d_inner + c] : b3f[src_base + (rel + 1u) * d_xbc + c];
+        float h2 = (rel >= 1u) ? b0f[(t_beg - 1u) * d_in + d_inner + c] : b3f[src_base + (rel + 2u) * d_xbc + c];
 
         uint woff = c * 4u;
         float w0 = b1f[woff + 0u];
@@ -261,14 +266,14 @@ kernel void main0(
             h0 = h1;
             h1 = h2;
             h2 = cur;
-            if (pingpong != 0u && dst_mode < 2u && tok == t_beg) {
-                uint d0_base = src_bank * bank_stride + lyr_off;
+            if (ring_save != 0u && dst_mode < 4u) {
+                uint d0_base = ((src_bank + (tok - t_beg)) & bank_mask) * bank_stride + lyr_off;
                 b3f[d0_base + 0u * d_xbc + c] = h0;
                 b3f[d0_base + 1u * d_xbc + c] = h1;
                 b3f[d0_base + 2u * d_xbc + c] = h2;
             }
         }
-        if (dst_mode < 2u && (pingpong == 0u || (t_end - t_beg) > 1u)) {
+        if (ring_save == 0u && dst_mode < 4u && t_end == seg_end) {
             uint d_base = dst_mode * bank_stride + lyr_off;
             b3f[d_base + 0u * d_xbc + c] = h0;
             b3f[d_base + 1u * d_xbc + c] = h1;
@@ -277,13 +282,15 @@ kernel void main0(
         return;
     }
 
-    // 5: Mamba-2 Selective Scan with dual-bank persistent state + read-only segmented mode!
+    // 5: Mamba-2 Selective Scan with ring-bank persistent state + read-only segmented mode!
     // Grid: (n_head_ssm, ceil(ssm_head_dim / 8), n_segs_or_1). WG=256 (8 warps own 8 p-channels; d_state <= 128 across 32 lanes).
-    // b0=zxBCdt, b1=xbc_out, b2=ssm_params [dt_b(H) | ssm_a(H) | ssm_d(H)], b3=ssm_state [2*n_mamba*H*P*N], b4=y_out [N, d_inner], b5=segs.
+    // b0=zxBCdt, b1=xbc_out, b2=ssm_params [dt_b(H) | ssm_a(H) | ssm_d(H)], b3=ssm_state [n_banks*n_mamba*H*P*N], b4=y_out [N, d_inner], b5=segs.
     // Push: a0=d_inner, a1=H | (P << 16), a2=N | (G << 16), a3=n_tok (0=>segs), a4=packed bank/layer/n_mamba.
     if (op == NH_OP_MAMBA2_SSM_SCAN) {
-        threadgroup float sh_B[128];
-        threadgroup float sh_C[128];
+        threadgroup float4 sh_B4[32];
+        threadgroup float4 sh_C4[32];
+        threadgroup float* sh_B = reinterpret_cast<threadgroup float*>(sh_B4);
+        threadgroup float* sh_C = reinterpret_cast<threadgroup float*>(sh_C4);
         uint h = wg_id.x;
         uint p = wg_id.y * 8u + warp;
         uint d_inner = pc.a0;
@@ -300,16 +307,65 @@ kernel void main0(
 
         uint meta = pc.a4;
         uint m_idx = meta & 0xFFu;
-        uint src_bank = (meta >> 8u) & 1u;
-        uint dst_mode = (meta >> 9u) & 3u;
-        uint pingpong = (meta >> 11u) & 1u;
-        uint n_mamba = meta >> 12u;
+        uint src_bank = (meta >> 8u) & 3u;
+        uint dst_mode = (meta >> 10u) & 7u;
+        uint ring_save = (meta >> 13u) & 1u;
+        uint bank_mask = (((meta >> 14u) & 1u) != 0u) ? 3u : 1u;
+        uint n_mamba = meta >> 15u;
 
         uint ssm_bank_elems = n_mamba * d_inner * N;
         uint lyr_elems = m_idx * d_inner * N;
         bool p_ok = (p < P);
         uint hp = h * P + p;
         uint g_idx = h / (H / G);
+
+        float dt_b = b2f[h];
+        float A = b2f[H + h];
+        float D_skip = b2f[2u * H + h];
+
+        if (N == 128u) {
+            float4 stv = float4(0.0f);
+            if (p_ok) {
+                uint s_off = src_bank * ssm_bank_elems + lyr_elems + hp * 128u;
+                stv = *reinterpret_cast<device const float4*>(b3f + s_off + lane * 4u);
+            }
+
+            for (uint tok = t_beg; tok < t_end; ++tok) {
+                uint xbc_base = tok * d_xbc;
+                if (t < 128u) {
+                    sh_B[t] = b1f[xbc_base + d_inner + g_idx * 128u + t];
+                    sh_C[t] = b1f[xbc_base + d_inner + G * 128u + g_idx * 128u + t];
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (p_ok) {
+                    uint z_base = tok * d_in;
+                    float dt = softplus_f(b0f[z_base + d_inner + d_xbc + h] + dt_b);
+                    float dA = exp(dt * A);
+                    float xp = b1f[xbc_base + hp];
+                    float zv = b0f[z_base + hp];
+                    float4 bv = sh_B4[lane];
+                    float4 cv = sh_C4[lane];
+                    stv = fma(float4(dA), stv, bv * (dt * xp));
+                    float acc = dot(stv, cv);
+                    float y_ssm = warp_sum(acc) + D_skip * xp;
+                    if (lane == 0u) {
+                        b4f[tok * d_inner + hp] = silu_f(zv) * y_ssm;
+                    }
+                    if (ring_save != 0u && dst_mode < 4u) {
+                        uint d0_off = ((src_bank + (tok - t_beg)) & bank_mask) * ssm_bank_elems + lyr_elems + hp * 128u;
+                        *reinterpret_cast<device float4*>(b3f + d0_off + lane * 4u) = stv;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (p_ok && ring_save == 0u && dst_mode < 4u) {
+                uint d_off = dst_mode * ssm_bank_elems + lyr_elems + hp * 128u;
+                *reinterpret_cast<device float4*>(b3f + d_off + lane * 4u) = stv;
+            }
+            return;
+        }
 
         float st[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         if (p_ok) {
@@ -320,10 +376,6 @@ kernel void main0(
                 if (n < N) { st[k] = b3f[s_off + n]; }
             }
         }
-
-        float dt_b = b2f[h];
-        float A = b2f[H + h];
-        float D_skip = b2f[2u * H + h];
 
         for (uint tok = t_beg; tok < t_end; ++tok) {
             uint xbc_base = tok * d_xbc;
@@ -353,8 +405,8 @@ kernel void main0(
                 if (lane == 0u) {
                     b4f[tok * d_inner + hp] = silu_f(zv) * y_ssm;
                 }
-                if (pingpong != 0u && dst_mode < 2u && tok == t_beg) {
-                    uint d0_off = src_bank * ssm_bank_elems + lyr_elems + hp * N;
+                if (ring_save != 0u && dst_mode < 4u) {
+                    uint d0_off = ((src_bank + (tok - t_beg)) & bank_mask) * ssm_bank_elems + lyr_elems + hp * N;
                     #pragma unroll
                     for (uint k = 0u; k < 4u; ++k) {
                         uint n = lane * 4u + k;
@@ -365,7 +417,7 @@ kernel void main0(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (p_ok && dst_mode < 2u && (pingpong == 0u || (t_end - t_beg) > 1u)) {
+        if (p_ok && ring_save == 0u && dst_mode < 4u) {
             uint d_off = dst_mode * ssm_bank_elems + lyr_elems + hp * N;
             #pragma unroll
             for (uint k = 0u; k < 4u; ++k) {

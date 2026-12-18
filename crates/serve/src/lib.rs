@@ -1669,7 +1669,14 @@ impl Engine {
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
+                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            if greedy && *use_mtp {
+                                nh.set_prediction_tokens(prediction_tokens.map(|p| p.to_vec()));
+                            } else {
+                                nh.set_prediction_tokens(None);
+                            }
                             let (_, c) = nh.generate_stream(gpu, ids, max_new, *use_mtp, sample, &mut s)?;
+                            nh.set_prediction_tokens(None);
                             cached = c;
                         }
                         ModelGraph::Inkling(ig, dspark) => {

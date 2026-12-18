@@ -845,3 +845,170 @@ fn nemotron_h_eval_logits_batch_all_5_invariants() -> Result<()> {
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn nemotron_h_ssd_chunk_parity_and_bat() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else { return Ok(()); };
+    let dir = std::env::temp_dir().join("lunatic_nemotron_h_ssd_chunk_test");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("ssd_chunk.gguf");
+
+    // Configure exact Mamba-2 geometry used by Nano-4B / Lightning-30B-A3B (`ssm_head_dim=64`, `ssm_d_state=128`).
+    let e = 256u64;
+    let vocab = 128u64;
+    let n_ff = 256u64;
+    let n_head = 4u64;
+    let n_kv = 2u64;
+    let hd = 64u64;
+    let d_inner = 256u64;
+    let n_head_ssm = 4u64; // d_inner / 4 == 64!
+    let d_state = 128u64;
+    let n_grp = 2u64;
+    let d_xbc = d_inner + 2 * n_grp * d_state; // 768
+    let d_in = d_inner + d_xbc + n_head_ssm;   // 1028
+    let q = Canonical::Q8;
+
+    let mut tensors = Vec::new();
+    tensors.push(TensorDef {
+        name: "token_embd.weight".into(),
+        dims: vec![e, vocab],
+        canon: Canonical::F32,
+        data: f32_bytes(&synth_f32_vec((e * vocab) as usize, 101, 0.5, 0.0)),
+    });
+    add_mamba_layer(&mut tensors, 0, e, d_inner, d_xbc, d_in, n_head_ssm, q, 200);
+    add_attn_layer(&mut tensors, 1, e, n_head * hd, n_kv * hd, q, 300);
+    add_dense_mlp_layer(&mut tensors, 2, e, n_ff, q, 400);
+    tensors.push(TensorDef {
+        name: "output_norm.weight".into(),
+        dims: vec![e],
+        canon: Canonical::F32,
+        data: f32_bytes(&synth_f32_vec(e as usize, 500, 0.15, 1.0)),
+    });
+    push_weight(&mut tensors, "output.weight", vec![e, vocab], q, 600);
+
+    let kvs = [
+        ("general.architecture", KvVal::Str("nemotron_h")),
+        ("nemotron_h.block_count", KvVal::U32(3)),
+        ("nemotron_h.embedding_length", KvVal::U32(e as u32)),
+        ("nemotron_h.vocab_size", KvVal::U32(vocab as u32)),
+        ("nemotron_h.context_length", KvVal::U32(1024)),
+        ("nemotron_h.attention.layer_norm_rms_epsilon", KvVal::F32(1e-5)),
+        ("nemotron_h.attention.head_count", KvVal::U32(n_head as u32)),
+        ("nemotron_h.attention.head_count_kv", KvVal::U32(n_kv as u32)),
+        ("nemotron_h.attention.key_length", KvVal::U32(hd as u32)),
+        ("nemotron_h.ssm.inner_size", KvVal::U32(d_inner as u32)),
+        ("nemotron_h.ssm.state_size", KvVal::U32(d_state as u32)),
+        ("nemotron_h.ssm.group_count", KvVal::U32(n_grp as u32)),
+        ("nemotron_h.ssm.time_step_rank", KvVal::U32(n_head_ssm as u32)),
+        ("nemotron_h.ssm.conv_kernel", KvVal::U32(4)),
+        ("nemotron_h.feed_forward_length", KvVal::U32(n_ff as u32)),
+    ];
+    write_gguf(&path, &kvs, &tensors)?;
+
+    let g = Gguf::open(&path)?;
+    let sp = path.with_extension("qsc");
+    sidecar::build(&g, &sp, 4096)?;
+    let sc = Sidecar::open(&sp)?;
+    let cfg = NemotronHConfig::from_gguf(&g)?;
+    assert_eq!(cfg.ssm_head_dim, 64);
+    assert_eq!(cfg.ssm_d_state, 128);
+
+    let cpu = NemotronHCpu::new(cfg.clone());
+    let mut rt = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 512, None)?;
+
+    // 1. CPU vs GPU SSD chunk parity across unaligned and multi-chunk lengths (`N = 32, 37, 64, 128, 256`)
+    for len in [32usize, 37, 64, 128, 256] {
+        let prompt: Vec<u32> = (0..len).map(|i| ((i * 17 + 3) % vocab as usize) as u32).collect();
+        let (cl, _, _) = cpu.eval_sequence(&g, None, &prompt, None)?;
+        rt.reset_state(&gpu)?;
+        let (gl, _) = rt.eval_logits(&gpu, &prompt)?;
+        let (cos, mad) = cos_and_mad(&cl, &gl);
+        println!("ssd_chunk N={len}: cos={cos:.6} mad={mad:.6}");
+        assert!(cos >= 0.999 && mad < 0.05, "ssd_chunk N={len} mismatch: cos={cos} mad={mad}");
+    }
+
+    // 2. Step-by-step vs SSD chunked prefill on `N = 35`
+    let p35: Vec<u32> = (0..35).map(|i| ((i * 13 + 5) % vocab as usize) as u32).collect();
+    rt.reset_state(&gpu)?;
+    let (pf_35, _) = rt.eval_logits(&gpu, &p35)?;
+    rt.reset_state(&gpu)?;
+    let mut st_35 = Vec::new();
+    for (i, &t) in p35.iter().enumerate() {
+        st_35 = rt.step(&gpu, t, i as u32)?.1;
+    }
+    let (cos_sp, mad_sp) = cos_and_mad(&pf_35, &st_35);
+    println!("ssd_chunk N=35 step vs pf: cos={cos_sp:.6} mad={mad_sp:.6}");
+    assert!(cos_sp >= 0.999 && mad_sp < 0.05);
+
+    // 3. Mixed-length segmented `eval_logits_batch` (`N_prefix=36`, suffixes `[5, 35, 48]`) -> Q=1 & BAT=0.0
+    let prefix: Vec<u32> = (0..36).map(|i| ((i * 7 + 1) % vocab as usize) as u32).collect();
+    let s0: Vec<u32> = (0..5).map(|i| ((i + 10) % vocab as usize) as u32).collect();
+    let s1: Vec<u32> = (0..35).map(|i| ((i + 40) % vocab as usize) as u32).collect();
+    let s2: Vec<u32> = (0..48).map(|i| ((i + 80) % vocab as usize) as u32).collect();
+    let sufs: Vec<&[u32]> = vec![&s0, &s1, &s2];
+
+    let mut seq_ref = Vec::new();
+    for suf in &sufs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(suf);
+        rt.reset_state(&gpu)?;
+        seq_ref.push(rt.prefill_range(&gpu, &full, 0, true)?.unwrap());
+    }
+    let (batch_out, _) = rt.eval_logits_batch(&gpu, &prefix, &sufs)?;
+    for (qi, (r, b)) in seq_ref.iter().zip(&batch_out).enumerate() {
+        let (cos, mad) = cos_and_mad(r, b);
+        assert!(cos >= 0.9995 && mad < 1e-2, "ssd batch seq q={qi}: cos={cos} mad={mad}");
+    }
+    let mut rev = sufs.clone();
+    rev.reverse();
+    let (rev_out, _) = rt.eval_logits_batch(&gpu, &prefix, &rev)?;
+    for (qi, b) in batch_out.iter().enumerate() {
+        let rb = &rev_out[rev.len() - 1 - qi];
+        let max_diff = b.iter().zip(rb).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert_eq!(max_diff, 0.0, "ssd batch BAT violated q={qi}: {max_diff}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn nemotron_h_multi_bank_m4_and_burst_parity() -> Result<()> {
+    let Some(gpu) = hardware_gpu() else { return Ok(()); };
+    let dir = std::env::temp_dir().join("lunatic_nemotron_h_m4_burst_test");
+    std::fs::create_dir_all(&dir)?;
+
+    let p_dense = dir.join("m4_dense.gguf");
+    let p_moe = dir.join("m4_moe.gguf");
+    build_dense_gguf(&p_dense, Canonical::Q8)?;
+    build_moe_gguf(&p_moe, Canonical::Q8, 320, true)?;
+
+    for (label, path, has_mtp) in [("dense", &p_dense, false), ("moe_mtp", &p_moe, true)] {
+        let g = Gguf::open(path)?;
+        let sp = path.with_extension("qsc");
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = Sidecar::open(&sp)?;
+        let cfg = NemotronHConfig::from_gguf(&g)?;
+        let mut rt = NemotronHGpu::new(&g, &cfg, &sc, &gpu, 256, None)?;
+        assert_eq!(rt.has_mtp(), has_mtp);
+
+        let prompt = vec![4u32, 9, 17, 42, 77, 108];
+        let (plain, acc0, dr0) = rt.generate_greedy(&gpu, &prompt, 24, false)?;
+        assert_eq!((acc0, dr0), (0, 0));
+
+        // Craft a prediction buffer hitting a=3 (M=4 full accept), a=1, a=0, a=2, exercising ring-bank rollback.
+        let mut pred = vec![prompt[4], prompt[5], plain[0], plain[1], plain[2], plain[3]];
+        pred.extend_from_slice(&[plain[3], plain[4], plain[5], 250, 251]); // a=1 then bonus=plain[6]
+        pred.extend_from_slice(&[plain[5], plain[6], 249, 248, 247]);      // a=0 then bonus=plain[7]
+        pred.extend_from_slice(&[plain[6], plain[7], plain[8], plain[9], 246]); // a=2 then bonus=plain[10]
+        pred.extend_from_slice(&plain[10..]);
+
+        rt.set_prediction_tokens(Some(pred));
+        let (spec, _, _) = rt.generate_greedy(&gpu, &prompt, 24, true)?;
+        rt.set_prediction_tokens(None);
+        assert_eq!(plain, spec, "[{label}] M=4 + Burst + MTP diverged from plain greedy!");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
