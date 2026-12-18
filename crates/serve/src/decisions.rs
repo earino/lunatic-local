@@ -1565,7 +1565,7 @@ fn build_decision_answer(q: &DecisionQuestion, probs: Vec<f64>) -> DecisionAnswe
 
 /// Execute all questions in a decision request against the loaded `Engine`.
 /// Primes the shared `state`/`input` prefix once on prefix-caching engines (`Qwen4`, `Flint`),
-/// then runs a single forward pass per question and scores candidate label logits.
+/// then evaluates multiple text questions in one segmented forward sweep when supported (or single-pass per question).
 pub fn evaluate_decisions(
     engine: &SharedEngine,
     input: &DecisionInput,
@@ -1700,19 +1700,17 @@ pub fn evaluate_decisions(
 
     let rendered_state_eff = render_state_with_image_sentinels(input);
     let shared_prefix_str = format_shared_prefix(dialect, &rendered_state_eff);
-    let shared_prefix_ids = if !has_images {
-        eng.tok
-            .encode(&shared_prefix_str)
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?
-    } else {
-        Vec::new()
-    };
 
     let mut total_input_tokens = 0usize;
     let mut total_cached_tokens = 0usize;
+    let mut answers: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
 
     if !has_images {
-        let mut answers: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
+        let shared_prefix_ids = eng
+            .tok
+            .encode(&shared_prefix_str)
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+
         let mut eval_items: Vec<(usize, Vec<Vec<String>>, Vec<u32>)> = Vec::with_capacity(questions.len());
         for (orig_idx, q) in questions.iter().enumerate() {
             if let Some(deg) = degenerate_answer(q) {
@@ -1778,11 +1776,10 @@ pub fn evaluate_decisions(
         });
     }
 
-    let mut answers = Vec::with_capacity(questions.len());
-
+    let mut mm_answers = Vec::with_capacity(questions.len());
     for q in questions {
         if let Some(deg) = degenerate_answer(q) {
-            answers.push(deg);
+            mm_answers.push(deg);
             continue;
         }
 
@@ -1818,7 +1815,7 @@ pub fn evaluate_decisions(
             .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}")))?;
             let gen_text = tok_arc.decode(&gen_ids).unwrap_or_default();
             let (top, bottom, left, right) = parse_box_coords(&gen_text).unwrap_or((0.0, 1.0, 0.0, 1.0));
-            answers.push(DecisionAnswer::Box {
+            mm_answers.push(DecisionAnswer::Box {
                 top,
                 bottom,
                 left,
@@ -1840,16 +1837,123 @@ pub fn evaluate_decisions(
         total_cached_tokens += cached;
 
         let probs = score_label_groups(&eng.tok, &logits, &label_groups);
-        answers.push(build_decision_answer(q, probs));
+        mm_answers.push(build_decision_answer(q, probs));
     }
 
     Ok(EvalMetrics {
         model_name: eng.model_name.clone(),
-        answers,
+        answers: mm_answers,
         input_tokens: total_input_tokens,
         cached_tokens: total_cached_tokens,
         inference_ms: t0.elapsed().as_secs_f64() * 1e3,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_choice(id: &str, keys: &[&str]) -> DecisionQuestion {
+        DecisionQuestion {
+            id: Some(id.to_string()),
+            kind: QuestionKind::Choice {
+                instructions: None,
+                options: keys
+                    .iter()
+                    .map(|k| ChoiceOption {
+                        value: Value::String((*k).to_string()),
+                        key: (*k).to_string(),
+                        description: None,
+                    })
+                    .collect(),
+                show_key_always: false,
+            },
+        }
+    }
+
+    fn mk_score(id: &str, n_levels: usize) -> DecisionQuestion {
+        DecisionQuestion {
+            id: Some(id.to_string()),
+            kind: QuestionKind::Score {
+                instructions: None,
+                levels: (0..n_levels)
+                    .map(|i| ScoreLevel {
+                        label: format!("L{i}"),
+                        description: None,
+                        raw_criterion: Value::String(format!("L{i}")),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn degenerate_and_build_decision_answers_preserve_contracts() {
+        let q_c1 = mk_choice("c1", &["only"]);
+        assert!(matches!(
+            degenerate_answer(&q_c1),
+            Some(DecisionAnswer::Choice { winner_idx: 0, confidence, .. }) if (confidence - 1.0).abs() < 1e-12
+        ));
+
+        let q_s1 = mk_score("s1", 1);
+        assert!(matches!(
+            degenerate_answer(&q_s1),
+            Some(DecisionAnswer::Score { expected, confidence, .. }) if expected.abs() < 1e-12 && (confidence - 1.0).abs() < 1e-12
+        ));
+
+        let q_b = DecisionQuestion {
+            id: Some("b".into()),
+            kind: QuestionKind::Boolean { instructions: None, true_crit: None, false_crit: None },
+        };
+        assert!(degenerate_answer(&q_b).is_none());
+        assert!(matches!(
+            build_decision_answer(&q_b, vec![0.82, 0.18]),
+            DecisionAnswer::Boolean { prob_true } if (prob_true - 0.82).abs() < 1e-12
+        ));
+
+        let q_c3 = mk_choice("c3", &["a", "b", "c"]);
+        assert!(matches!(
+            build_decision_answer(&q_c3, vec![0.1, 0.7, 0.2]),
+            DecisionAnswer::Choice { winner_idx: 1, .. }
+        ));
+
+        let q_s3 = mk_score("s3", 3);
+        assert!(matches!(
+            build_decision_answer(&q_s3, vec![0.1, 0.2, 0.7]),
+            DecisionAnswer::Score { expected, .. } if (expected - 1.6).abs() < 1e-12
+        ));
+    }
+
+    #[test]
+    fn mixed_degenerate_and_batched_slot_reassembly_preserves_order() {
+        let qs = vec![
+            mk_choice("first_deg", &["only"]),
+            mk_choice("eval_a", &["x", "y"]),
+            mk_score("mid_deg", 1),
+            DecisionQuestion {
+                id: Some("eval_b".into()),
+                kind: QuestionKind::Boolean { instructions: None, true_crit: None, false_crit: None },
+            },
+        ];
+        let mut answers: Vec<Option<DecisionAnswer>> = vec![None; qs.len()];
+        let mut eval_indices = Vec::new();
+        for (idx, q) in qs.iter().enumerate() {
+            if let Some(d) = degenerate_answer(q) {
+                answers[idx] = Some(d);
+            } else {
+                eval_indices.push(idx);
+            }
+        }
+        assert_eq!(eval_indices, vec![1, 3]);
+        answers[1] = Some(build_decision_answer(&qs[1], vec![0.25, 0.75]));
+        answers[3] = Some(build_decision_answer(&qs[3], vec![0.91, 0.09]));
+
+        let resolved: Vec<DecisionAnswer> = answers.into_iter().map(|a| a.unwrap()).collect();
+        assert!(matches!(resolved[0], DecisionAnswer::Choice { winner_idx: 0, .. }));
+        assert!(matches!(resolved[1], DecisionAnswer::Choice { winner_idx: 1, .. }));
+        assert!(matches!(resolved[2], DecisionAnswer::Score { expected, .. } if expected.abs() < 1e-12));
+        assert!(matches!(resolved[3], DecisionAnswer::Boolean { prob_true } if (prob_true - 0.91).abs() < 1e-12));
+    }
 }
 
 /// Build an ordered JSON map of labels -> descriptions for diagnostics / tests.
@@ -1873,7 +1977,7 @@ pub fn summarize_answers(questions: &[DecisionQuestion], answers: &[DecisionAnsw
 }
 
 #[cfg(test)]
-mod tests {
+mod nemotron_decision_tests {
     use super::*;
 
     #[test]

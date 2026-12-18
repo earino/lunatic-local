@@ -510,14 +510,15 @@ fn main() -> Result<()> {
             q4.reset_state(&gpu)?;
             let mut plain_toks = Vec::new();
             let t_pl = Instant::now();
-            let p_st = q4.generate_stream(&gpu, &ids, n_gen.min(64), None, &mut |t| {
+            let p_st = q4.generate_stream(&gpu, &ids, n_gen, None, &mut |t| {
                 plain_toks.push(t);
                 true
             })?;
             let pl_dec_s = (t_pl.elapsed().as_secs_f64() - p_st.prefill_secs).max(1e-9);
             println!(
-                "[plain] {:.2} tok/s | text={:?}",
+                "[plain] {:.2} tok/s | gen={} | text={:?}",
                 plain_toks.len() as f64 / pl_dec_s,
+                plain_toks.len(),
                 tok.decode(&plain_toks)
             );
             if q4.dflash2.is_some() || (q4.has_mtp && n_draft > 0) {
@@ -533,7 +534,7 @@ fn main() -> Result<()> {
                     &gpu,
                     Some(&sc),
                     &ids,
-                    n_gen.min(64),
+                    n_gen,
                     eff_nd,
                     None,
                     None,
@@ -545,13 +546,16 @@ fn main() -> Result<()> {
                 )?;
                 let sp_dec_s = (t_sp.elapsed().as_secs_f64() - s_st.prefill_secs).max(1e-9);
                 println!(
-                    "[spec ] {:.2} tok/s (acc {}/{} = {:.1}%, {:.2} tok/round) | parity={} | text={:?}",
+                    "[spec ] {:.2} tok/s (acc {}/{} = {:.1}%, {:.2} tok/round) | parity={} | gen={} draft={:.3}s verify={:.3}s | text={:?}",
                     spec_toks.len() as f64 / sp_dec_s,
                     s_st.accepted,
                     s_st.drafted,
                     100.0 * s_st.accepted as f64 / s_st.drafted.max(1) as f64,
                     spec_toks.len() as f64 / s_st.rounds.max(1) as f64,
                     plain_toks == spec_toks,
+                    spec_toks.len(),
+                    s_st.draft_secs,
+                    s_st.verify_secs,
                     tok.decode(&spec_toks)
                 );
             }
@@ -560,6 +564,17 @@ fn main() -> Result<()> {
         if do_profile {
             q4.reset_state(&gpu)?;
             q4.profile_categories(&gpu, 760, prof_pos)?;
+            if q4.replay_ssm && q4.batch_m >= 2 {
+                // One-draft MTP commits either the input alone or the input and accepted draft.
+                for kept in [1, 2] {
+                    let mut secs = 0.0;
+                    for _ in 0..4 {
+                        q4.step_verify_slice(&gpu, &[760, 760], prof_pos, None)?;
+                        secs += q4.commit_state(&gpu, kept)?;
+                    }
+                    println!("[replay kept={kept}] {:.3} ms/round", secs * 1000.0 / 4.0);
+                }
+            }
         }
 
         if let Some(ref fpath) = ppl_file {

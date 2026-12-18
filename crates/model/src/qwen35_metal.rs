@@ -356,7 +356,11 @@ impl Qwen35MetalEngine {
             }
         }
 
-        let logits = self.dec.read_role(gpu, "logits")?;
+        let logits = if save_final_logits {
+            self.dec.read_role(gpu, "logits")?
+        } else {
+            Vec::new()
+        };
         if let Ok(snap) = self.snapshot_state(
             gpu,
             ids,
@@ -378,20 +382,15 @@ impl Qwen35MetalEngine {
             self.dec.ctx
         );
         if let Some(idx) = self.cache.find_best(prefix, true) {
-            let (hit_len, has_logits) = (
-                self.cache.entries[idx].tokens.len(),
-                self.cache.entries[idx].last_logits.is_some(),
-            );
-            if hit_len == prefix.len() && has_logits {
-                return Ok(hit_len);
-            }
             let (restored_len, _) = self.restore_entry_by_idx(gpu, idx)?;
-            let _ = self.prefill_suffix_and_cache(gpu, g, prefix, restored_len, true)?;
-            return Ok(prefix.len());
+            if restored_len < prefix.len() {
+                let _ = self.prefill_suffix_and_cache(gpu, g, prefix, restored_len, false)?;
+            }
+            return Ok(restored_len);
         }
         self.dec.reset_state(gpu)?;
-        let _ = self.prefill_suffix_and_cache(gpu, g, prefix, 0, true)?;
-        Ok(prefix.len())
+        let _ = self.prefill_suffix_and_cache(gpu, g, prefix, 0, false)?;
+        Ok(0)
     }
 
     /// Single-pass hardware-matrix evaluation of `ids` returning `(final_logits, cached_prefix_tokens)`.
@@ -410,8 +409,14 @@ impl Qwen35MetalEngine {
                 if let Some(l) = saved_logits {
                     return Ok((l, restored_len));
                 }
-            }
-            if restored_len < ids.len() {
+                if ids.len() > 1 {
+                    if let Some(idx2) = self.cache.find_best(&ids[..ids.len() - 1], true) {
+                        let (r2, _) = self.restore_entry_by_idx(gpu, idx2)?;
+                        let logits = self.prefill_suffix_and_cache(gpu, g, ids, r2, true)?;
+                        return Ok((logits, r2));
+                    }
+                }
+            } else {
                 let logits = self.prefill_suffix_and_cache(gpu, g, ids, restored_len, true)?;
                 return Ok((logits, restored_len));
             }
@@ -419,6 +424,99 @@ impl Qwen35MetalEngine {
         self.dec.reset_state(gpu)?;
         let logits = self.prefill_suffix_and_cache(gpu, g, ids, 0, true)?;
         Ok((logits, 0))
+    }
+
+    /// Evaluate all `suffixes` sharing `prefix` in packed read-only segmented `GpuPrefill` sub-batches.
+    /// Leaves prefix GDN/conv state and full KV `[0..prefix.len())` intact across sub-batches.
+    pub fn eval_logits_batch(&mut self, gpu: &Gpu, g: &Gguf, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        let pos0 = prefix.len();
+        ensure!(
+            pos0 < self.dec.ctx as usize && suffixes.iter().all(|s| pos0 + s.len() <= self.dec.ctx as usize),
+            "prompt exceeds ctx {}",
+            self.dec.ctx
+        );
+        if prefix.is_empty() {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_hit = 0usize;
+            for suf in suffixes {
+                let (logits, h) = self.eval_logits(gpu, g, suf)?;
+                total_hit += h;
+                out.push(logits);
+            }
+            return Ok((out, total_hit));
+        }
+
+        let eff_cap = self.pf.max_batch.min((self.dec.ctx as usize).saturating_sub(pos0));
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut cur_sub: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if eff_cap == 0 || suf.len() > eff_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur_sub.is_empty() && (cur_toks + suf.len() > eff_cap || cur_sub.len() >= 256) {
+                batches.push(std::mem::take(&mut cur_sub));
+                cur_toks = 0;
+            }
+            cur_toks += suf.len();
+            cur_sub.push(i);
+        }
+        if !cur_sub.is_empty() {
+            batches.push(cur_sub);
+        }
+
+        let multi_batches: Vec<Vec<usize>> = batches
+            .into_iter()
+            .filter_map(|b| {
+                if b.len() == 1 {
+                    seq_indices.push(b[0]);
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+
+        let mut total_cached = 0usize;
+        if !multi_batches.is_empty() {
+            let hit = if let Some(idx) = self.cache.find_best(prefix, true) {
+                self.restore_entry_by_idx(gpu, idx)?.0
+            } else {
+                self.dec.reset_state(gpu)?;
+                0
+            };
+            if hit < pos0 {
+                let _ = self.prefill_suffix_and_cache(gpu, g, prefix, hit, false)?;
+            }
+
+            for batch in multi_batches {
+                let seg_slices: Vec<&[u32]> = batch.iter().map(|&qi| suffixes[qi]).collect();
+                let (logits_vec, _) = self.pf.run_segmented(&self.dec, gpu, g, &seg_slices, pos0 as u32)?;
+                for (qi, logits) in batch.into_iter().zip(logits_vec) {
+                    results[qi] = Some(logits);
+                    total_cached += pos0;
+                }
+            }
+        }
+
+        for qi in seq_indices {
+            let suf = suffixes[qi];
+            let mut ids = Vec::with_capacity(prefix.len() + suf.len());
+            ids.extend_from_slice(prefix);
+            ids.extend_from_slice(suf);
+            let (logits, h) = self.eval_logits(gpu, g, &ids)?;
+            total_cached += h;
+            results[qi] = Some(logits);
+        }
+
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     fn read_m1_logits_slice(&self) -> &[f32] {

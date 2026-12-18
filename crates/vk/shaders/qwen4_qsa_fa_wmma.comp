@@ -117,16 +117,35 @@ void main() {
     uint row_half = lane >> 4u; // 0..1  (RDNA3 WMMA row_half)
 
     uint pos0 = fr.u[0];
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
+    uint shape = fr.u[3];
+    uint n_segs = ((shape & 0x40000000u) != 0u) ? fr.u[5] : 0u;
+    bool tree = (n_segs == 0u) && ((shape >> 28u) == 9u) && pc.n_tokens <= 16u;
+    uint fork = (shape >> 16u) & 255u, side = (shape >> 8u) & 255u;
+    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (shape & (tree ? 255u : 0x0FFFFFFFu));
+    uint seg_off = 0u;
+    uint seg_len = N;
+    uint seg_gbase = 0u;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr.u[6] + seg_idx * 4u;
+        seg_off = fr.u[stab];
+        seg_len = fr.u[stab + 1u];
+        seg_gbase = fr.u[stab + 3u];
+    }
 #ifdef GATHER
-    uint q_start = q_blk * 4u;
-    if (q_start >= N) return;
-    uint q_len = min(4u, N-q_start)*8u;
+    uint q_local = q_blk * 4u;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(4u, seg_len - q_local) * 8u;
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
     uint kvh = h;
 #else
-    uint q_start = q_blk * BR;
-    if (q_start >= N) { return; }
-    uint q_len = min(BR, N - q_start);
+    uint q_local = q_blk * BR;
+    if (q_local >= seg_len) { return; }
+    uint q_len = min(BR, seg_len - q_local);
+    uint q_start = seg_off + q_local;
+    uint log_q_pos0 = pos0 + q_local;
 
     uint gqa_rep = pc.n_head / pc.n_kv;
     uint kvh = h / gqa_rep;
@@ -188,36 +207,38 @@ void main() {
     coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mb;
 
 #ifdef GATHER
-    uint unionBase = q_blk*2049u;
-    uint blocks = min(smask.u[unionBase],2048u);
-    uint tail = (pos0+q_start+1u) & ~3u;
-    uint end = pos0+q_start+q_len/8u;
-    uint keys = blocks*4u + (end > tail ? end-tail : 0u);
+    uint unionBase = (seg_gbase + q_blk) * 2049u;
+    uint blocks = min(smask.u[unionBase], 2048u);
+    uint tail = (log_q_pos0 + 1u) & ~3u;
+    uint end = log_q_pos0 + q_len / 8u;
+    uint keys = blocks * 4u + (end > tail ? end - tail : 0u);
     for (uint k_start = 0u; k_start < keys; k_start += BC) {
-        uint k_len = min(BC,keys-k_start);
+        uint k_len = min(BC, keys - k_start);
         if (tid < BC) {
             uint i = k_start + tid;
             uint mask = 0u, p = 0u;
-            if (i < blocks*4u) {
-                uint entry = smask.u[unionBase+1u+i/4u];
-                p = (entry>>4u)*4u + i%4u;
+            if (i < blocks * 4u) {
+                uint entry = smask.u[unionBase + 1u + i / 4u];
+                uint p_log = (entry >> 4u) * 4u + i % 4u;
+                p = (n_segs > 0u && p_log >= pos0) ? (pos0 + seg_off + (p_log - pos0)) : p_log;
                 mask = entry & 15u;
             } else if (i < keys) {
                 // An incomplete block is not selected by the indexer. Include
                 // it only on rows where it has not yet become a full block.
-                p = tail + (i-blocks*4u);
-                for (uint j=0u; j<q_len/8u; j++) {
-                    uint limit = pos0+q_start+j+1u;
-                    if (p >= (limit & ~3u) && p < limit) mask |= 1u<<j;
+                uint p_log = tail + (i - blocks * 4u);
+                for (uint j = 0u; j < q_len / 8u; j++) {
+                    uint limit = log_q_pos0 + j + 1u;
+                    if (p_log >= (limit & ~3u) && p_log < limit) mask |= 1u << j;
                 }
+                p = (n_segs > 0u && p_log >= pos0) ? (pos0 + seg_off + (p_log - pos0)) : p_log;
             }
             keyPos[tid] = p;
             visibility[tid] = mask;
         }
         barrier();
 #else
-    uint max_k_pos = pos0 + q_start + q_len;
-    uint tail_safe_limit = (pos0 + q_start) & ~3u;
+    uint max_k_pos = log_q_pos0 + q_len;
+    uint tail_safe_limit = log_q_pos0 & ~3u;
 
     for (uint k_start = 0u; k_start < max_k_pos; k_start += BC) {
         if (SPARSE != 0u && (k_start + BC) <= tail_safe_limit) {
@@ -231,7 +252,13 @@ void main() {
 
 #ifdef INT8_QK
         for (uint c = sg; c < BC; c += 8u) {
-            uint kb = kv_layer_base + KEY(c) * slot_stride + kvh * head_u32;
+#ifdef GATHER
+            uint k_phys = KEY(c);
+#else
+            uint k_log = k_start + c;
+            uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+#endif
+            uint kb = kv_layer_base + k_phys * slot_stride + kvh * head_u32;
             ki[c*SI+lane] = c < k_len ? int(kv.u[kb+4u+lane]) : 0;
             ki[c*SI+lane+32u] = c < k_len ? int(kv.u[kb+36u+lane]) : 0;
             if (lane < 8u) ks8[c*8u+lane] = c < k_len ? unpackHalf2x16(kv.u[kb+lane/2u])[lane&1u] : 0.0;
@@ -241,7 +268,13 @@ void main() {
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
+#ifdef GATHER
                 uint kb = kv_layer_base + KEY(c) * slot_stride + kvh * head_u32;
+#else
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint kb = kv_layer_base + k_phys * slot_stride + kvh * head_u32;
+#endif
                 load_kv_row_w32(kb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 4u; ++p) {
@@ -296,7 +329,7 @@ void main() {
             uint blk = k_pos >> 2u;
             uint bw = blk >> 5u;
             uint bbit = 1u << (blk & 31u);
-            bool is_dense_interior = (SPARSE == 0u) && (k_len == BC) && (k_start + BC - 1u <= pos0 + q_start + r0) && (r0 + 16u <= q_len);
+            bool is_dense_interior = (SPARSE == 0u) && (k_len == BC) && (k_start + BC - 1u <= log_q_pos0 + r0) && (r0 + 16u <= q_len);
             if (is_dense_interior) {
                 [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                     uint r = r0 + row_half + 2u * e;
@@ -305,8 +338,10 @@ void main() {
             } else {
                 [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                     uint r = r0 + row_half + 2u * e;
-                    uint q_pos = pos0 + q_start + r;
+                    uint q_pos = log_q_pos0 + r;
                     bool keep = (r < q_len && col < k_len && k_pos <= q_pos);
+                    // Tree rows fit in the last (non-interior) query tile.
+                    if (tree && r >= side && k_pos >= pos0 + fork && k_pos < pos0 + side) keep = false;
                     if (SPARSE != 0u && keep) {
                         uint n_pool = (q_pos + 1u) >> 2u;
                         if (n_pool > 512u && k_pos < (n_pool << 2u)) {
@@ -347,7 +382,13 @@ void main() {
         for (uint c = sg; c < BC; c += 8u) {
             uint dst = c * SD;
             if (c < k_len) {
+#ifdef GATHER
                 uint vb = kv_layer_base + KEY(c) * slot_stride + (pc.n_kv + kvh) * head_u32;
+#else
+                uint k_log = k_start + c;
+                uint k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0));
+                uint vb = kv_layer_base + k_phys * slot_stride + (pc.n_kv + kvh) * head_u32;
+#endif
                 load_kv_row_w32(vb, dst, lane);
             } else {
                 [[unroll]] for (uint p = 0u; p < 4u; ++p) {

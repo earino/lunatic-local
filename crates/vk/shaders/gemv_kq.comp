@@ -25,6 +25,7 @@ layout(constant_id = 0) const uint FORMAT = 5;
 layout(constant_id = 1) const uint CB = 128;   // codes bytes per block
 layout(constant_id = 2) const uint PB = 16;     // params bytes per block
 layout(constant_id = 3) const uint M = 1;       // tokens per sweep (verify)
+layout(constant_id = 6) const bool SINGLE_BLOCK = false; // K=256: four independent rows per SIMD32
 layout(constant_id = 4) const uint CONTIG = 0;  // 0 = o0..o7 per token, 1 = contiguous o0[m * n_rows + row]
 
 layout(binding = 0) readonly buffer Cd  { uint codes[]; } c;
@@ -66,9 +67,10 @@ void scale_min_k4(uint j, uint s, out uint sc, out uint mn) {
 const uint ONES = 0x01010101u;
 
 void main() {
-    uint lane = gl_LocalInvocationIndex % 32u;
-    uint warp = gl_LocalInvocationIndex / 32u;
-    uint warps = gl_WorkGroupSize.x / 32u;
+    uint width = SINGLE_BLOCK ? 8u : 32u;
+    uint lane = gl_LocalInvocationIndex % width;
+    uint warp = gl_LocalInvocationIndex / width;
+    uint warps = gl_WorkGroupSize.x / width;
     uint row = gl_WorkGroupID.x * warps + warp;
     if (row >= pc.n_rows) { return; }
 
@@ -287,8 +289,10 @@ void main() {
         }
     }
     for (uint m2 = 0u; m2 < M; ++m2) {
-        acc[m2] += subgroupShuffleXor(acc[m2], 16u);
-        acc[m2] += subgroupShuffleXor(acc[m2], 8u);
+        if (!SINGLE_BLOCK) {
+            acc[m2] += subgroupShuffleXor(acc[m2], 16u);
+            acc[m2] += subgroupShuffleXor(acc[m2], 8u);
+        }
         acc[m2] += subgroupShuffleXor(acc[m2], 4u);
         acc[m2] += subgroupShuffleXor(acc[m2], 2u);
         acc[m2] += subgroupShuffleXor(acc[m2], 1u);

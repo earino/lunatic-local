@@ -601,7 +601,8 @@ This path supports 128-wide draft heads, context up to 65,536 and blocks up to 1
 Set these environment variables before loading the model. None is needed for the default path.
 
 - `LUNATIC_SPEC_SAMPLE=1` enables positive-temperature Qwen3.x DFlash verification with `--draft`. Each proposal is deterministic. Draw once from the **target** distribution at each reachable row, accept a match, and emit the draw on rejection. The draft shortlist never truncates the target distribution. Uses the ordinary sampler (including its 64-candidate cap), with the same RNG stream through serial fallback. Mixed-precision logits can still produce different text from serial generation.
-- `LUNATIC_WEAVER=1` enables a **lazy** greedy fork: rank a runner-up using draft probabilities and verify its remaining continuation only if the target selects it. This saves a new proposal on a hit, not a verifier pass. It is not Metal's parallel tree kernel.
+- `LUNATIC_WEAVER=1` enables a **lazy** greedy fork: rank a runner-up using draft probabilities and verify its remaining continuation only if the target selects it. This saves a new proposal on a hit, not a verifier pass.
+- `LUNATIC_WEAVER=parallel` puts a main path and an optional runner-up path in **one target prefill** for greedy Wave32 DFlash. The two paths share their prefix but have separate causal masks, logical RoPE positions and convolution/GDN histories. After scoring, only the winning rows advance state, target KV and draft features. The vocabulary head still scores groups of four, skipping unreachable groups. The verifier uses at most 16 physical rows, with up to four alternate rows. In this mode the default draft cap is 15 even on 4B; `--n-draft` sets a smaller cap. The next proposal width depends on recent acceptance and measured cost versus serial fallback when available. Short tails use serial decode. Sampled requests do not fork.
 - `LUNATIC_SPEC_AUTO=1` compares plain, embedded MTP (greedy only) and explicitly loaded DFlash at request boundaries. With `--draft` this can additionally load embedded MTP, increasing memory use. It tries each available mode, then uses smoothed decode time per token, occasionally probing alternatives. It excludes prefill and sink time, ignores short completions and tracks sampled requests separately. Use `LUNATIC_SPEC_PROFILE=1` to see the actual mode. Changing modes can reduce prefix reuse.
 - `LUNATIC_QSA_INT8=1` selects INT8 QK WMMA for dense and gathered prefill on supported RDNA 3/3.5 devices with Q8 KV. Queries use 32-channel scales; packed keys feed INT32 dot products, while softmax and PV accumulation stay FP32. This does **not** shrink the Q8 cache or change decode attention. It is experimental: 8,184-token retrieval on the 890M took 11.53 s vs 11.05 s with the default floating-point QK (two-run means).
 
@@ -615,7 +616,21 @@ LUNATIC_SPEC_SAMPLE=1 python scripts/rdna_bench.py models/Qwen3.5-4B/Q*.gguf \
 
 On a Radeon 890M (same 4B Q4_K_M, single warm HTTP runs, 32 completion tokens, temperature 0.75), counting went from 23.65 to 47.56 tok/s with sampled DFlash; TCP/UDP prose went from 23.69 to 22.64 tok/s and differed in wording. Remove `--draft` for the plain baseline.
 
+To isolate the tree from changes in proposal width, use the same checkpoint, prompt and **explicit** cap on both runs:
+
+```bash
+for mode in 1 parallel; do
+  LUNATIC_WEAVER=$mode LUNATIC_SPEC_PROFILE=1 python scripts/rdna_bench.py \
+    models/Qwen3.5-4B/Q*.gguf --draft models/dflash35/*.gguf --n-draft 15 \
+    --ctx 4096 --depths 128 --tokens 64 --task code --runs 2
+done
+```
+
+The benchmark records requested environment overrides in JSONL. Check `spec weaver` and `spec width` in the server log for actual branch choices and width changes. Predictable runs may use the linear path throughout. Do not interpret a wider counting run as a tree-only gain.
+
 ### Wave32 decode and long context
+
+On Wave32, sampled Qwen3.x decode records a logits-only graph. Q6_K planar heads skip the greedy screening and rescoring passes before computing full logits. Other heads skip argmax reduction and readback. Quantized projections also omit the FP32 activation mirror when all consumers use packed Q8. Mixed-format layers retain it when needed.
 
 Radeon 890M, RADV, Qwen3.5-4B Q4_K_M, 16,384 context, Q8 KV. Mean of two warm greedy HTTP counting requests per depth (48 completion tokens). Decode rate is `(completion_tokens - 1) / seconds after first content`; it excludes prefill. Each row compares the **same checkpoint and mode** against `e7bab46`. MTP rows use the separate embedded-MTP checkpoint.
 

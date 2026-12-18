@@ -456,6 +456,21 @@ kernel void main0(
                     device const half* A_h = reinterpret_cast<device const half*>(A);
                     bool qkv_f16    = (pc.a1 >= 2u);
                     bool state_only = (pc.a1 == 3u);
+                    bool ro_seg     = (pc.a1 == 4u);
+                    if (ro_seg) {
+                        device const uint* fr = reinterpret_cast<device const uint*>(V);
+                        float p0 = t0, p1 = t1, p2 = t2;
+                        for (uint tok = 0u; tok < n_tok; ++tok) {
+                            if (fr[8u + tok] != 0u) {
+                                t0 = p0; t1 = p1; t2 = p2;
+                            }
+                            float x = float(A_h[tok * cd + c]);
+                            float acc = fma(w3, x, fma(w2, t2, fma(w1, t1, w0 * t0)));
+                            O_h[tok * cd + c] = half(silu_f(acc));
+                            t0 = t1; t1 = t2; t2 = x;
+                        }
+                        return;
+                    }
                     for (uint tok = 0u; tok < l_main; ++tok) {
                         float x = qkv_f16 ? float(A_h[tok * cd + c]) : A[tok * cd + c];
                         if (!state_only) {
@@ -527,6 +542,8 @@ kernel void main0(
             // `A = q_full [N][2*nh*hd] f32` (in) / `qg [N][2*nh*hd] f32` (out in-place? No: `A = q_full`, `Y_add = v [N][nkv*hd]`? Wait: unsplit writes into `O` = `qg [N][2*nh*hd]`? Let's bind:
             //  `A = q_full` (read) AND `qg` (`O` f32 write for Q/gate!), `B = k [N][nkv*hd] f32` (in-place norm+RoPE, wait we also need `kv_k` and `kv_v`!)
             // Cleanest 2-mode split (`(pc.a2 & 0x80000000u) == 0u` = Q prep, `!= 0u` = K norm+RoPE+KV append):
+            uint seg_off  = pc.a0 >> 16u;
+            uint nh_kvh   = pc.a0 & 0xFFFFu;
             uint hd       = pc.n;
             uint rd       = pc.a1 & 0xFFFFu;
             uint l_main   = (pc.a1 >> 16u) & 0xFFu;
@@ -536,12 +553,13 @@ kernel void main0(
             bool no_gate  = (pc.a2 & 0x40000000u) != 0u;
             uint pos0     = pc.a2 & 0x3FFFFFFFu;
             if (!is_k) {
-                uint nh       = pc.a0;
-                uint tok      = g / nh;
-                uint h        = g - tok * nh;
-                uint rope_pos = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok);
-                uint src      = no_gate ? ((tok * nh + h) * hd) : ((tok * nh + h) * (2u * hd));
-                uint q_dst    = no_gate ? src : ((tok * 2u * nh + h) * hd);
+                uint nh        = nh_kvh;
+                uint tok_local = g / nh;
+                uint h         = g - tok_local * nh;
+                uint tok       = seg_off + tok_local;
+                uint rope_pos  = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok_local);
+                uint src       = no_gate ? ((tok * nh + h) * hd) : ((tok * nh + h) * (2u * hd));
+                uint q_dst     = no_gate ? src : ((tok * 2u * nh + h) * hd);
                 float v       = (t < hd) ? A[src + t] : 0.0f;
                 if (!no_gate && t < hd) O[q_dst + nh * hd + t] = A[src + hd + t];
                 float ss = simd_sum(v * v);
@@ -561,10 +579,11 @@ kernel void main0(
                 }
             } else {
                 // K prep + KV append (`g = tok * nkv + kvh`): `A = k [N][nkv*hd]`, `B = v_in [N][nkv*hd]`, `W = k_norm_w [hd]`, `V = kv_k (half*)`, `O = kv_v (half*)`
-                uint nkv      = pc.a0;
-                uint tok      = g / nkv;
-                uint kvh      = g - tok * nkv;
-                uint rope_pos = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok);
+                uint nkv       = nh_kvh;
+                uint tok_local = g / nkv;
+                uint kvh       = g - tok_local * nkv;
+                uint tok       = seg_off + tok_local;
+                uint rope_pos  = (l_main > 0u && tok >= l_main) ? (pos0 + parent_b + 1u + (tok - l_main)) : (pos0 + tok_local);
                 uint base     = (tok * nkv + kvh) * hd;
                 float kv_val = (t < hd) ? A[base + t] : 0.0f;
                 float ss = simd_sum(kv_val * kv_val);

@@ -392,6 +392,15 @@ impl Qwen4DFlash2Gpu {
             .context("target sidecar missing output.weight")?;
         let full_vocab = lm_ent.rows as usize;
         let cfg = Qwen4DFlash2Config::from_gguf(&dg, full_vocab)?;
+        let flint = g_tgt.meta.get_u32("flint.block_count").is_some();
+        if flint {
+            ensure!(cfg.h == 2048 && cfg.inter == 6144 && cfg.n_layer == 5 && cfg.nh == 32 && cfg.nkv == 8
+                && cfg.hd == 128 && cfg.block_size == 8 && cfg.target_layers == [6, 16, 27, 37, 47]
+                && cfg.mask_token_id == 150019 && cfg.selector_rank == 256 && cfg.selector_top_k == 16
+                && cfg.conv_kernel == 2 && cfg.conv_group_size == 16 && cfg.sliding_window == 2048
+                && full_vocab == 150144 && dg.vocab.tokens == g_tgt.vocab.tokens,
+                "expected a matching Flint-DFlash2 draft and target vocabulary");
+        }
         let h = cfg.h;
         let inter = cfg.inter;
         let nh = cfg.nh;
@@ -502,6 +511,11 @@ impl Qwen4DFlash2Gpu {
         let codes_row = (lm_ent.codes_len / lm_ent.rows) as usize;
         let params_row = (lm_ent.params_len / lm_ent.rows) as usize;
         let lm_fmt = mm_fmt_df2(lm_ent.canonical)?;
+        // NVFP4 uses the auxiliary binding for the target's global scale, not the IQ lookup table.
+        let lm_aux = if flint && lm_ent.canonical == Canonical::Nvfp4 {
+            let scale = crate::flint::read_weight_scale_scalar(g_tgt, "output.weight")?;
+            upload_f32(&mut keep, gpu, &[scale])?
+        } else { i_tab };
         let can_sl = req_sl >= 4096 && req_sl + 1024 < full_vocab && (codes_row & 3) == 0 && (params_row & 3) == 0;
 
         let (sl_len, i_lm_codes, i_lm_params, i_sl_ids, shortlist) = if can_sl {
@@ -861,12 +875,13 @@ impl Qwen4DFlash2Gpu {
                 ));
                 meta.push((p_ap, (nh + nkv) as u32, bs32, 1, true));
 
+                let split_ring = flint && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
                 let p_ar = push_pipe(
                     &mut pipes,
                     pipe_q4_op(
                         gpu,
                         Q4_OP_DF2_ATTN_RING,
-                        1,
+                        if split_ring { 8 } else { 1 },
                         &keep[i_blk_q],
                         &keep[k_ring_idxs[il]],
                         &keep[v_ring_idxs[il]],
@@ -882,10 +897,10 @@ impl Qwen4DFlash2Gpu {
                     hd as u32,
                     win as u32,
                     bs32,
-                    0.0,
+                    if flint && dg.meta.get_bool("dflash.attention.causal") == Some(false) { 1.0 } else { 0.0 },
                     0.0,
                 ));
-                meta.push((p_ar, nkv as u32, bs32, 1, true));
+                meta.push((p_ar, (if split_ring { nh } else { nkv }) as u32, bs32, 1, true));
 
                 add_mm8(&mut pipes, &mut pushes, &mut meta, &lw.w_out, i_blk_attn_f16, i_blk_sub_f32, true)?;
                 let p_ac1 = push_pipe(
@@ -1005,7 +1020,7 @@ impl Qwen4DFlash2Gpu {
                     &keep[i_lm_params],
                     &keep[i_blk_norm_f16],
                     &keep[i_logits],
-                    &keep[i_tab],
+                    &keep[lm_aux],
                     &keep[i_dummy],
                 )?,
             );

@@ -3649,13 +3649,14 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
     })?;
     let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
     let mut accepted = 0;
-    for max_new in 1..=12usize {
+    for max_new in (1..=12usize).chain([257]) {
         let mut out_p = Vec::new();
         plain.reset_state(&gpu)?;
         plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
             out_p.push(t);
             true
         })?;
+        assert_eq!(out_p.len(), max_new);
         let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
         let mut out_s = Vec::new();
         spec.reset_state(&gpu)?;
@@ -3672,10 +3673,13 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
         for nd in [1usize, 2] {
             let mut out_m = Vec::new();
             spec.reset_state(&gpu)?;
-            spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
+            let stats = spec.generate_stream_mtp(&gpu, &prompt, max_new, nd, &mut |t| {
                 out_m.push(t);
                 true
             })?;
+            if max_new == 257 {
+                assert!(stats.drafted - stats.accepted > nd, "need a rejection before the last round");
+            }
             let hit_m = spec.restore_prefix_or_reset(&gpu, &query, false)?;
             assert_eq!(out_m, out_p, "max_new {max_new} mtp(nd={nd}): outputs differ");
             assert_eq!(hit_m, hit_p, "max_new {max_new} mtp(nd={nd}): turn anchor at {hit_m}, plain at {hit_p}");
@@ -3750,6 +3754,124 @@ fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
     assert!(hit_f2 >= fork.len(), "fork turn 2 resumed at {hit_f2}, expected >= {}", fork.len());
     assert_eq!(out_f2, cold(&fork2)?, "fork turn 2 from grown evicted bank diverged from cold");
     assert!(eng.history_bank_bytes() < full, "banks grew to full size: {} of {full}", eng.history_bank_bytes());
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// Synthetic CI verification for `eval_logits_batch`: checks sequential `eval_logits` parity across
+/// unaligned `pos0`, forced sub-batch splitting (`set_prefill_chunk_cap(Some(32))`), reversed-order
+/// isolation, prefix immutability, multi-slot checkpoint restore, and interleaving with `generate_stream` + MTP.
+#[test]
+fn qwen4_eval_logits_batch_parity_subbatch_order_and_chat_interleave() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_eval_batch_ci")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+
+    let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 2)?;
+    assert!(eng.has_mtp, "expected inline MTP block active");
+
+    let prefix: Vec<u32> = (0..37u32).map(|i| (i * 11 + 3) % 120).collect();
+    let suf_lens = [9usize, 12, 8, 15, 11, 10];
+    let suffixes: Vec<Vec<u32>> = suf_lens
+        .iter()
+        .enumerate()
+        .map(|(qi, &len)| (0..len as u32).map(|j| (j * 17 + (qi as u32) * 29 + 7) % 120).collect())
+        .collect();
+    let suf_refs: Vec<&[u32]> = suffixes.iter().map(|s| s.as_slice()).collect();
+
+    // 1. Sequential reference logits for each suffix on clean oracle (priming the exact same prefix with chunk_cap=32)
+    oracle.set_prefill_chunk_cap(Some(32));
+    oracle.reset_state(&gpu)?;
+    assert_eq!(oracle.prime_prefix(&gpu, &prefix)?, 0);
+    let mut seq_logits = Vec::with_capacity(suf_refs.len());
+    for suf in &suf_refs {
+        let mut full = prefix.clone();
+        full.extend_from_slice(suf);
+        let (logits, hit) = oracle.eval_logits(&gpu, &full)?;
+        assert_eq!(hit, prefix.len());
+        seq_logits.push(logits);
+    }
+
+    // 2. Prime + forced sub-batch `eval_logits_batch` (65 suffix tokens across cap=32 -> 3 sub-batches!)
+    eng.set_prefill_chunk_cap(Some(32));
+    eng.reset_state(&gpu)?;
+    assert_eq!(eng.prime_prefix(&gpu, &prefix)?, 0);
+    let (bat_logits, cached) = eng.eval_logits_batch(&gpu, &prefix, &suf_refs)?;
+    assert_eq!(cached, prefix.len() * suf_refs.len());
+    assert_eq!(bat_logits.len(), seq_logits.len());
+
+    for (qi, (s_l, b_l)) in seq_logits.iter().zip(bat_logits.iter()).enumerate() {
+        let max_diff = s_l.iter().zip(b_l.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let s_am = s_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        let b_am = b_l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+        assert_eq!(s_am, b_am, "suffix {qi}: argmax mismatch ({s_am} vs {b_am})");
+        assert!(max_diff < 1e-3, "suffix {qi}: max_logit_diff={max_diff} >= 1e-3");
+    }
+
+    // 3. Reversed-order cross-question isolation (exact 0.0 diff)
+    let rev_refs: Vec<&[u32]> = suf_refs.iter().rev().copied().collect();
+    let (rev_logits, _) = eng.eval_logits_batch(&gpu, &prefix, &rev_refs)?;
+    for (qi, b_l) in bat_logits.iter().enumerate() {
+        let r_l = &rev_logits[rev_logits.len() - 1 - qi];
+        let rev_diff = b_l.iter().zip(r_l.iter()).map(|(&a, &b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert_eq!(rev_diff, 0.0, "suffix {qi}: reversed-order diff {rev_diff} != 0");
+    }
+
+    // 4. Prefix immutability: sequential eval_logits reusing `prefix` right after `eval_logits_batch`
+    let mut probe_full = prefix.clone();
+    probe_full.extend_from_slice(&suffixes[0]);
+    let (probe_logits, probe_hit) = eng.eval_logits(&gpu, &probe_full)?;
+    assert_eq!(probe_hit, prefix.len());
+    let imm_diff = seq_logits[0]
+        .iter()
+        .zip(probe_logits.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(imm_diff < 1e-5, "post-batch prefix probe mutated (diff={imm_diff})");
+
+    // 5. Interleave with normal chat (`generate_stream` + `generate_stream_spec` MTP) & multi-slot restore!
+    eng.set_prefill_chunk_cap(None);
+    oracle.set_prefill_chunk_cap(None);
+    let chat_prompt: Vec<u32> = (0..53u32).map(|i| (i * 19 + 5) % 120).collect();
+    oracle.reset_state(&gpu)?;
+    let mut oracle_plain = Vec::new();
+    oracle.generate_stream(&gpu, &chat_prompt, 8, None, &mut |t| {
+        oracle_plain.push(t);
+        true
+    })?;
+
+    // Run normal chat right after batched decisions without reset_state!
+    let hit_chat1 = eng.restore_prefix_or_reset(&gpu, &chat_prompt, false)?;
+    let mut eng_plain = Vec::new();
+    eng.generate_stream(&gpu, &chat_prompt[hit_chat1..], 8, None, &mut |t| {
+        eng_plain.push(t);
+        true
+    })?;
+    assert_eq!(eng_plain, oracle_plain, "post-batch generate_stream diverged from cold oracle");
+
+    // Run batched decision on another prefix, then resume `chat_prompt` with MTP!
+    let (_, _) = eng.eval_logits_batch(&gpu, &prefix, &suf_refs[..3])?;
+    let mut chat_turn2 = chat_prompt.clone();
+    chat_turn2.extend_from_slice(&oracle_plain);
+    chat_turn2.extend((0..6u32).map(|i| (i * 23 + 11) % 120));
+
+    oracle.reset_state(&gpu)?;
+    let mut oracle_turn2 = Vec::new();
+    oracle.generate_stream(&gpu, &chat_turn2, 8, None, &mut |t| {
+        oracle_turn2.push(t);
+        true
+    })?;
+
+    let hit_chat2 = eng.restore_prefix_or_reset(&gpu, &chat_turn2, true)?;
+    let mut eng_mtp = Vec::new();
+    eng.generate_stream_spec(&gpu, Some(&sc), &chat_turn2[hit_chat2..], 8, 1, None, None, &[], &mut |t| {
+        eng_mtp.push(t);
+        true
+    })?;
+    assert_eq!(eng_mtp, oracle_turn2, "post-batch MTP resume diverged from cold oracle");
+
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

@@ -483,6 +483,28 @@ fn qwen35_xmx_mm_moe_gqa_and_ops_parity() {
         }
         assert!(max_err < 1e-4, "Q4_OP_RMS_NORM_Q err {max_err}");
 
+        if use_qsa_wave32(&gpu) {
+            let packed = || {
+                let mut codes = vec![0u8; e];
+                let mut scales = vec![0u8; e / 8];
+                gpu.read_buf(&b_q8, &mut codes).unwrap();
+                gpu.read_buf(&b_sa, &mut scales).unwrap();
+                (codes, scales)
+            };
+            let reference = packed();
+            let sentinel = vec![0xa5; 4 * e];
+            gpu.write_buf(&b_f32, &sentinel).unwrap();
+            gpu.write_buf(&b_h, bytemuck::cast_slice(&h_in)).unwrap();
+            gpu.write_buf(&b_q8, &vec![0; e]).unwrap();
+            gpu.write_buf(&b_sa, &vec![0; e / 8]).unwrap();
+            let only_q8 = q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 1, 0, 1, 0, 1e-6, 0.0);
+            gpu.run_items(&[Item::Dispatch3(&p_dec, &only_q8, 1, 1, 1, false)], 1).unwrap();
+            assert_eq!(packed(), reference);
+            let mut mirror = vec![0; 4 * e];
+            gpu.read_buf(&b_f32, &mut mirror).unwrap();
+            assert_eq!(mirror, sentinel);
+        }
+
         // Prefill PF_OP_RMS_NORM_F16 (add_sub=1, write_f32=1)
         gpu.write_buf(&b_h, bytemuck::cast_slice(&h_in)).unwrap();
         let p_pf = pipe_q4_pf_op(&gpu, PF_OP_RMS_NORM_F16, &b_h, &b_sub, &b_nw, &b_f16, &b_f32, &dummy).unwrap();

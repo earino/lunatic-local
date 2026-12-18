@@ -17,6 +17,7 @@ use crate::qwen35_gpu::{DenseW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
 
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
+pub(crate) const PF_MAX_SEGS: usize = 256;
 
 fn mm_fmt(c: Canonical) -> Option<u32> {
     Some(canonical_mm_fmt(c))
@@ -130,12 +131,15 @@ pub(crate) struct Qwen35Prefill {
     cfg: Qwen35Config,
     ctx: u32,
     n_cap: usize,
+    chunk_override: Option<usize>,
     gdn_snap_stride: u32,
     large_tile_threshold: usize,
     layer_inputs: Vec<usize>,
     // Convolution, decay/beta and GDN pipeline indices in execution order.
     recurrent_ops: Vec<[usize; 3]>,
     replay_inputs: Option<usize>,
+    tap_rows: Option<(usize, u64)>,
+    kv: (usize, u64),
     i_big0: usize,
     i_ba: usize,
     bufs: Vec<Buf>,
@@ -193,8 +197,9 @@ impl Qwen35Prefill {
         let dummy = &keep[i_dummy];
         let tab = &keep[i_tab];
 
-        // Frame: [pos0, live_slot, n_state_slots, chunk_n | mrope_flag, mode, _, _, _, (t,y,x)*n_cap]
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3)?;
+        // Frame: [pos0, live_slot, n_state_slots, chunk_n | flags, mrope_flag, n_segs, seg_table_off, _,
+        //         (t,y,x)*n_cap, (seg_off, seg_len, 0, 0)*PF_MAX_SEGS]
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3 + PF_MAX_SEGS * 4)?;
         let i_pf_h = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_h_norm = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_tok_emb = alloc_f32(&mut bufs, gpu, n_cap * e)?;
@@ -645,6 +650,7 @@ impl Qwen35Prefill {
             cfg: cfg.clone(),
             ctx,
             n_cap,
+            chunk_override: None,
             gdn_snap_stride,
             large_tile_threshold: if gpu.coopmat.f16_m == 16 { 65 } else { 256 },
             bufs,
@@ -653,6 +659,8 @@ impl Qwen35Prefill {
             layer_inputs,
             recurrent_ops,
             replay_inputs: None,
+            tap_rows: None,
+            kv: (i_kv_cache, 2 * nkv as u64 * if kv_q8 { 68 * 4 } else { 256 * 2 }),
             i_big0,
             i_ba,
             mtp_steps,
@@ -676,6 +684,7 @@ impl Qwen35Prefill {
             self.recurrent_ops.len() as u64 * 16 * row as u64)?);
         let idx = alloc_bytes(&mut self.bufs, gpu, self.n_cap as u64 * stride as u64 * 2)?;
         let h = &self.bufs[self.i_pf_h];
+        self.tap_rows = Some((idx, stride as u64 * 2));
         let taps = &self.bufs[idx];
         let pi = push_pipe(&mut self.pipes, pipe_q4_op(gpu, Q4_OP_PACK_TAP_F16, 1, h, taps, h, h, h, h)?);
         // Insert in reverse execution order, preserving the GGUF feature-column order.
@@ -691,7 +700,19 @@ impl Qwen35Prefill {
     }
 
     pub fn chunk_cap(&self) -> usize {
+        self.chunk_override.map(|c| c.clamp(8, self.n_cap)).unwrap_or(self.n_cap)
+    }
+
+    pub fn n_cap(&self) -> usize {
         self.n_cap
+    }
+
+    pub fn seg_table_off(&self) -> usize {
+        8 + self.n_cap * 3
+    }
+
+    pub fn set_chunk_override(&mut self, cap: Option<usize>) {
+        self.chunk_override = cap;
     }
 
     pub fn buf(&self, idx: usize) -> &Buf {
@@ -699,18 +720,67 @@ impl Qwen35Prefill {
     }
 
     pub fn run_chunk(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
-        self.execute(gpu, pos0, n, with_mtp, false)
+        self.execute(gpu, pos0, n, with_mtp, false, None)
+    }
+
+    /// Move selected alternate rows into the rejected main suffix. All copies
+    /// are disjoint: the planner limits the side to the main suffix length.
+    pub fn compact_branch(&self, gpu: &Gpu, keep: &[Buf], pos: u32, fork: usize, side: usize, count: usize) -> Result<()> {
+        anyhow::ensure!(fork + count <= side && side + count <= 16 && count != 0, "invalid branch copy");
+        let mut items = Vec::new();
+        let mut copy = |buf, base, bytes| {
+            items.push(Item::Copy(buf, base + side as u64 * bytes, buf, base + fork as u64 * bytes, count as u64 * bytes));
+        };
+        let (kv, bytes) = self.kv;
+        for layer in 0..self.cfg.n_attn() as u64 {
+            copy(&keep[kv], (layer * self.ctx as u64 + pos as u64) * bytes, bytes);
+        }
+        let (taps, stride) = self.tap_rows.unwrap();
+        copy(self.buf(taps), 0, stride);
+        let saved = self.buf(self.replay_inputs.unwrap());
+        let qkv = self.cfg.conv_dim() as u64 * 2;
+        let ba = self.cfg.dt_rank as u64 * 8;
+        for layer in 0..self.recurrent_ops.len() as u64 {
+            let base = layer * 16 * (qkv + ba);
+            copy(saved, base, qkv);
+            copy(saved, base + 16 * qkv, ba);
+        }
+        gpu.run_items(&items, 1)?;
+        Ok(())
     }
 
     pub fn replay_accepted(&self, gpu: &Gpu, pos: u32, slot: usize, slots: usize, n: usize) -> Result<()> {
         anyhow::ensure!(self.replay_inputs.is_some() && (1..=16).contains(&n), "invalid DFlash replay length");
         let frame = [pos, slot as u32, slots as u32, n as u32, 0, 0, 0, 0];
         gpu.write_buf(self.buf(self.i_pf_frame), bytemuck::cast_slice(&frame))?;
-        self.execute(gpu, pos as usize, n, false, true)?;
+        self.execute(gpu, pos as usize, n, false, true, None)?;
         Ok(())
     }
 
-    fn execute(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool, replay: bool) -> Result<f64> {
+    /// Submit a read-only segmented multi-question prefill batch sharing `[0..pos0)` without mutating
+    /// recurrent/conv/prefix KV state. Caller copies per-segment final hidden rows from `i_pf_h`.
+    pub fn run_chunk_segmented(
+        &self,
+        gpu: &Gpu,
+        pos0: usize,
+        n: usize,
+        n_segs: usize,
+        max_seg_len: usize,
+    ) -> Result<f64> {
+        self.execute(gpu, pos0, n, false, false, Some((n_segs as u32, max_seg_len as u32)))
+    }
+
+    fn execute(
+        &self,
+        gpu: &Gpu,
+        pos0: usize,
+        n: usize,
+        with_mtp: bool,
+        replay: bool,
+        seg_opt: Option<(u32, u32)>,
+    ) -> Result<f64> {
+        let is_seg = seg_opt.is_some();
+        let (n_segs, max_seg_len) = seg_opt.unwrap_or((1, 0));
         // Bound long-context FA work per submission to avoid ring timeouts.
         let work = (pos0 + n) * n;
         let batch = if gpu.coopmat.f16_m != 16 { usize::MAX }
@@ -718,7 +788,7 @@ impl Qwen35Prefill {
             else if self.cfg.n_embd >= 4096 || n > 512 || work > 8 << 20 { 128 }
             else { usize::MAX };
         #[cfg(not(target_os = "macos"))]
-        let graph = if use_qsa_wave32(gpu) {
+        let graph = if !is_seg && use_qsa_wave32(gpu) {
             let slot = if replay { 2 } else if n <= 16 { 1 } else { 0 };
             let key = GraphKey { rows: n, with_mtp, replay, batch };
             if let Some((cached, chain)) = &self.graphs.borrow()[slot] {
@@ -729,8 +799,12 @@ impl Qwen35Prefill {
         let n32 = n as u32;
         let use_lg = n >= self.large_tile_threshold;
         let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
-        let steps_iter = self.trunk_steps.iter().chain(if with_mtp { self.mtp_steps.iter() } else { [].iter() });
-        let cap = self.trunk_steps.len() + if with_mtp { self.mtp_steps.len() } else { 0 };
+        let steps_iter = self
+            .trunk_steps
+            .iter()
+            .filter(|st| !is_seg || !matches!(st, PfStep::CopyLast { .. }))
+            .chain(if !is_seg && with_mtp { self.mtp_steps.iter() } else { [].iter() });
+        let cap = self.trunk_steps.len() + if !is_seg && with_mtp { self.mtp_steps.len() } else { 0 };
         let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(cap);
         let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(cap);
 
@@ -757,7 +831,8 @@ impl Qwen35Prefill {
                 }
                 PfStep::Op { pi, push, gx, gy_is_n, bar } => {
                     pushes.push(push.clone());
-                    meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, 1, *bar));
+                    let gz = if is_seg && !*gy_is_n { n_segs } else { 1 };
+                    meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
                 }
                 PfStep::OpScaled { pi, push, gx, n_mult, bar } => {
                     pushes.push(push.clone());
@@ -775,10 +850,10 @@ impl Qwen35Prefill {
                         n_k_heads: nk,
                         conv_dim,
                         snap_stride: self.gdn_snap_stride,
-                        n_tokens: n32,
+                        n_tokens: if is_seg { 0 } else { n32 },
                     };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, nv, 2, 1, *bar));
+                    meta.push((*pi, nv, 2, if is_seg { n_segs } else { 1 }, *bar));
                 }
                 PfStep::Fa { pi, attn_idx, bar } => {
                     let pc = PcQ4QsaFa {
@@ -786,13 +861,15 @@ impl Qwen35Prefill {
                         ctx: self.ctx,
                         n_head: nh,
                         n_kv: nkv,
-                        n_tokens: n32,
+                        n_tokens: if is_seg { 0 } else { n32 },
                         scale: attn_scale,
                         mask_stride: 0,
                         tmask_stride: 0,
                     };
+                    let gx = if is_seg { max_seg_len.div_ceil(32) } else { n32.div_ceil(32) };
+                    let gz = if is_seg { n_segs } else { 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, n32.div_ceil(32), nh, 1, *bar));
+                    meta.push((*pi, gx, nh, gz, *bar));
                 }
                 PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));
@@ -819,7 +896,7 @@ impl Qwen35Prefill {
         let mut items = Vec::with_capacity(meta.len());
         let mut layer = 0;
         for (&(pi, gx, gy, gz, bar), push) in meta.iter().zip(&pushes) {
-            if let Some(saved) = self.replay_inputs.filter(|_| n <= 16) {
+            if let Some(saved) = self.replay_inputs.filter(|_| !is_seg && n <= 16) {
                 let ops = self.recurrent_ops.get(layer);
                 if replay && !ops.is_some_and(|ids| ids.contains(&pi)) { continue; }
                 if ops.is_some_and(|ids| pi == ids[0]) {

@@ -324,3 +324,62 @@ Refactor the function below...<|im_end|>
 " \
   --n-gen 128
 ```
+
+---
+
+## 5. Multi-Question Decision Batching (`eval_logits_batch`) — Contributor & Agent Guide
+
+The `/v1/systemone` and `/v1/decisions` endpoints score `Q` independent question suffixes sharing a common `prefix` (system prompt + context document). Instead of evaluating each `(prefix + suffix_q)` independently (`Q` separate forward passes, or `1` primed prefix pass + `Q` small prefill passes), modern GPU backends implement **read-only segmented prefill batching** via `eval_logits_batch(&mut self, ..., prefix, suffixes)`.
+
+### Core Architecture
+
+All `Q` suffixes are packed contiguously into a single sub-batch activation buffer `[sub_n, d_model]` (`sub_n = sum_q len(suffix_q)`), and processed **together** through shared dense GEMMs, MoE router/group-GEMM deduplication, norms, and residuals, while **attention and recurrent state ops isolate every segment**:
+
+1. **Prefix state read-only (`[0..prefix.len())`)**:
+   - The shared prefix is evaluated/restored ONCE before any sub-batch (`allow_exact = true`).
+   - All recurrent states (GDN SSM/conv1d in Qwen 3.5 / Qwen 4; SWA/full short-conv in Inkling 2 Mini) and prefix KV slots `[0..prefix.len())` are treated as **read-only initial conditions**.
+   - Every segment starts its recurrent recurrence cleanly from the saved prefix state (e.g., reloading prefix `conv_state` / SSM `h` whenever local segment offset == 0) and **never** writes modified recurrent state back to live prefix state buffers or prefix checkpoints.
+2. **Logical vs. physical KV & RoPE mapping**:
+   - Within segment `s` starting at packed offset `seg_off`, local token `local_t` (`0..seg_len`) has **logical position** `pos0 + local_t` (used for RoPE, causal mask `k_log <= pos0 + local_t`, relative bias `dist = q_log - k_log`, `tau(pos0 + local_t)`, and SWA window bounds).
+   - Suffix K/V writes go to **disjoint physical slots** `pos0 + seg_off + local_t` (or modulo ring size for SWA), mapped back inside attention via:
+     `k_phys = (k_log < pos0) ? k_log : (pos0 + seg_off + (k_log - pos0))`.
+   - Prefix KV entries `[0..pos0)` are shared across all segments at zero copy cost, and segments never see each other's tokens.
+3. **Final logit extraction without `[sub_n, vocab]` allocation**:
+   - Only the final token of each segment (`seg_off + seg_len - 1`) is copied into the single-token output head (`RMSNorm -> LM head -> logits`) so VRAM stays flat regardless of `Q`.
+
+### Per-Engine Implementation Summary
+
+| Engine | Target Architectures | Segmented Signal / Frame | Attention & Recurrence Isolation | Sub-batch Cap |
+| :--- | :--- | :--- | :--- | :--- |
+| `Qwen4Gpu` / `Qwen4Prefill` | Qwen 4 (`qwen4exp` hybrid GDN + sparse/full QSA + PLE) | `i_pf_frame[3] |= 0x4000_0000`, `n_segs = frame[5]`, `stab = frame[6]`, `frame[8..]` per-tok segment start flag + `mrope_mode = 2` | `qwen4_gdn_chunk` & `qwen4_pf_ops` (`PF_OP_GDN_CONV_SILU`, `PF_OP_PLE_CONV_ADD`, `PF_OP_IDX_K_POOL`) read-only at segment starts; `qwen4_qsa` (`QSA_OP_PREP`) + `qwen4_qsa_idx`; `qwen4_qsa_fa` / `qwen4_qsa_fa_sparse` `tgid.z = seg_idx` | `<= 512` (preserves `hc_sk`/`BM` schedule -> 100% parity) |
+| `Qwen35Gpu` / `Qwen35Prefill` | Qwen 3.5 / 3.8 Vulkan + macOS MoE (`qwen35moe`) | Same bit-30 `i_pf_frame` protocol | `qwen4_gdn_chunk` & `qwen4_pf_ops` read-only at segment starts; `qwen4_qsa_fa` `tgid.z = seg_idx` | `<= 511` (preserves `PF_MOE_BN_SMALL=32`) |
+| `Qwen35MetalEngine` / `GpuPrefill` | Qwen 3.5 / 3.8 dense on macOS Metal 4 (`qwen35`) | `i_frame` bit-30 frame (`elementwise.metal` `PF_GDN_AB_CONV` `a1=4`, `attn.metal` sentinel `pos=0xFFFFFFFE`) | `qwen4_gdn_chunk.metal` read-only `tgid.z`; `PF_ATTN_PREP_KV` `a0 |= seg_off << 16`; `attn.metal` `wg_id.z` | `pf.max_batch` |
+| `FlintGpu` / `FlPrefill` | RecursiveSI Flint (`flint`, SWA ring + NoPE global) | `i_pf_frame[3] |= 0x4000_0000`, `frame[8..]` = `pos_rope`, `stab = 8 + sub_n` | `flint_ops` (`FL_OP_QK_NORM_ROPE_KV`) writes physical `pos % kv_len` with `pos_rope`; `flint_attn` OP 2 `tgid.z = seg_idx` | `<= min(swa_free, 383)` (`swa_free = swa_ring_len - n_swa`; preserves `use_bn64=false`) |
+| `InklingGpu` / `PrefillPlan` | Inkling 2 Mini (`inkling2_loop`, SWA/full + short-conv + rel bias) | `ink_kv_prep` `has_dyn |= 4`, `OP_SHORT_CONV` `flags |= 32`, `ink_attn_prefill` `use_frame = 4` | `i_frame[1..=sub_n]` keeps exact `tau`; `i_frame[2048..]` holds `local_t` (mirrored into `conv_state[conv_meta_slot]`); `OP_SHORT_CONV` `flags & 8` commit skipped; `gl_WorkGroupID.z` / `wg_id.z = seg_idx` | `<= min(t_cap, 2047, swa_free)` |
+
+### 7 Non-Negotiable Contributor & Agent Invariants
+
+1. **Always zero unused frame header words (`frame[4..8]`) on unsegmented paths.**
+   GPU prefill buffers (`i_pf_frame` / `i_frame`) are reused across segmented and standard requests. Leaving stale `frame[5]` (`n_segs`) or `0x4000_0000` in `frame[3]` will corrupt subsequent single-turn chat or speculative verification passes.
+2. **Enforce SWA ring disjointness (`sub_n <= swa_ring_len - n_swa_win`).**
+   When `prefix.len() >= n_swa_win`, the oldest live prefix K/V sits at `(pos0 - n_swa_win) % ring_len`. Packing more than `swa_ring_len - n_swa_win` suffix tokens wraps the SWA ring and overwrites the tail of the prefix window! Always compute `swa_free` and either cap `eff_chunk_cap` or fall back to sequential `eval_logits` if `swa_free == 0`.
+3. **Never cross kernel reduction / tile-shape boundaries inside `eval_logits_batch`.**
+   GEMM/MoE tile shapes (`BM 32 vs 64`, `BN 32 vs 64`, `hc_sk 4 vs 1`) change FP16 accumulation trees. If changing `n_tok` crosses a dispatch-selection threshold relative to a single-question prefill (`BAT < 100.0` risk in `jevbench` calibration!), clamp the sub-batch token cap below the threshold (e.g., `<= 512` for Qwen 4, `<= 511` for Qwen 3.5, `<= 383` for Flint).
+4. **Keep prefix caches read-only during sub-batches and allow exact-prefix matching for priming/batching.**
+   `eval_logits()` and `generate_stream()` must still match **strict** prefixes (`l < prompt.len()`) so a final suffix remains to run the LM head, while `prime_prefix()` and `eval_logits_batch()` must allow **exact** matches (`l <= prefix.len()`, `allow_exact = true`) and preserve prefix KV / recurrent state across all sub-batches. For engines with optional speculative-draft snapshots (e.g. `InklingPrefixCache` + `DsparkGpu`), skip draft-less entries whenever a draft runner is active (`require_draft`) so `eval_logits_batch` cannot leave stale draft state.
+5. **Gate `prime_prefix` in `decisions.rs` on `eval_items.len() >= 2`.**
+   For a single question (`Q = 1`), eagerly priming + snapshotting the prefix only to run a 2-token prefill afterwards adds snapshot overhead with zero reuse.
+6. **Keep Metal (`.metal`) and Vulkan (`.comp`) shaders in strict lockstep.**
+   Both shader sets live in `crates/vk/{metal_shaders,shaders}/` and share the push-constant ABI and frame flags. Update **both** backends (plus WMMA variants such as `ink_attn_prefill_wmma.comp` and `flint_attn_wmma.comp`) whenever adding or modifying segmented ops, and verify both macOS Metal 4 (`cargo check --workspace --tests --locked --features metal`, which validates GLSL parse syntax in `crates/kernels/build.rs`) and Linux `glslc` / Vulkan compilation cleanly.
+7. **Always provide a safe sequential `eval_logits` fallback.**
+   Multi-slot configs (`n_seq_slots > 1`), empty prefixes, trailing/singleton work (`batch.len() == 1` on Flint/Inkling/`Qwen35MetalEngine`, or `q_sub = 1` still segmented on `Qwen4Gpu`/`Qwen35Gpu`), `suff_len > eff_cap`, architectures without prefill, and backends without segmented batching (e.g., `Backend::Cuda` unless explicitly implemented) must seamlessly fall back to sequential `eval_logits` and uniformly reject empty suffixes (`Err("empty suffix in eval_logits_batch")`).
+
+### Verification Checklist for Any New Model or Edit
+
+When adding or modifying `eval_logits_batch` on any backend, verify ALL FIVE invariants in a GPU test (see [crates/model/tests/qwen4_batch_parity.rs](crates/model/tests/qwen4_batch_parity.rs) and [crates/model/tests/all_engines_batch_parity.rs](crates/model/tests/all_engines_batch_parity.rs)):
+1. **Sequential parity**: batched logits vs. sequential `eval_logits(prefix ++ suffix_i)` within `< 1e-3` max abs diff (including segments `< 8`, `>= 8`, and `prefix.len() > n_swa` wrap for SWA models).
+2. **Order invariance**: reversing suffix order (`rev`) produces `0.000000` logit delta (proving zero cross-segment leakage).
+3. **Prefix immutability & multi-sub-batch consistency**: running multiple sub-batches does not corrupt `[0..prefix.len())` KV or recurrent state, and matching suffixes across sub-batches yield identical logits (`< 1e-5`).
+4. **Edge cases**: `Q = 0`, `Q = 1`, empty prefix, trailing singleton sub-batch, suffix exceeding `eff_cap`, and `pos0 + suf.len() > ctx` error handling.
+5. **Chat / decode interleaving**: after running `eval_logits_batch` (and/or `prime_prefix`), follow-up `eval_logits` and `generate_stream` / autoregressive `step` sharing or breaking the prefix match cold baseline cleanly.
+```
