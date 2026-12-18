@@ -153,6 +153,13 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
+const METAL_AND_VULKAN_HW: &[&str] = &[
+    "apple-silicon",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+];
+
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
