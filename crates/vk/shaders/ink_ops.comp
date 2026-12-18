@@ -10,6 +10,7 @@
 layout(local_size_x = 256) in;
 layout(constant_id = 0) const uint SPEC_OP = 255u;
 layout(constant_id = 1) const uint BATCH_M = 1u;
+layout(constant_id = 2) const uint SEG_MODE = 0u;
 
 layout(binding = 0) buffer B0f { float f[]; } b0f;
 layout(binding = 0) buffer B0v4 { vec4 v4[]; } b0v4;
@@ -607,7 +608,8 @@ void main() {
             return;
         }
 
-        if (BATCH_M == 0u && (pc.a3 & 8u) != 0u) {
+        bool is_seg = (SEG_MODE != 0u) && ((pc.a3 & 32u) != 0u);
+        if (BATCH_M == 0u && !is_seg && (pc.a3 & 8u) != 0u) {
             // Fast state-commit pass for parallel prefill conv (gy=1).
             // When pc.a2 == 0: updates live conv_state[so..so+2] from last 3 tokens.
             // When pc.a2 != 0: writes rollback snapshots (m+1)*pc.a2 + so for m=0..n_tok without touching live state!
@@ -634,15 +636,19 @@ void main() {
             return;
         }
 
-        uint m_begin = (BATCH_M == 0u) ? (gl_WorkGroupID.y * 32u) : 0u;
-        uint m_end = (BATCH_M == 0u) ? min(m_begin + 32u, n_tok) : BATCH_M;
+        uint m_begin = (BATCH_M == 0u && !is_seg) ? (gl_WorkGroupID.y * 32u) : 0u;
+        uint m_end = (BATCH_M == 0u) ? (is_seg ? n_tok : min(m_begin + 32u, n_tok)) : BATCH_M;
         if (m_begin >= n_tok) { return; }
 
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0;
         float x0, x1, x2;
         if (m_begin == 0u) {
-            x0 = b3f.f[so];
-            x1 = b3f.f[so + 1u];
-            x2 = b3f.f[so + 2u];
+            p0 = b3f.f[so];
+            p1 = b3f.f[so + 1u];
+            p2 = b3f.f[so + 2u];
+            x0 = p0;
+            x1 = p1;
+            x2 = p2;
         } else {
             uint ma = m_begin - 3u, mb = m_begin - 2u, mc = m_begin - 1u;
             if (sum8) {
@@ -662,6 +668,9 @@ void main() {
         uint wo = c * 4u;
         float w0 = b1f.f[wo], w1 = b1f.f[wo + 1u], w2 = b1f.f[wo + 2u], w3 = b1f.f[wo + 3u];
         for (uint m = m_begin; m < m_end; ++m) {
+            if (is_seg && b3u.u[pc.a2 + m] == 0u) {
+                x0 = p0; x1 = p1; x2 = p2;
+            }
             float x3;
             if (sum8) {
                 uint base = m * 8u * ch + c;
@@ -671,7 +680,7 @@ void main() {
                 x3 = b0f.f[m * ch + c];
             }
             float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
-            if ((pc.a3 & 1u) != 0u) {
+            if (!is_seg && (pc.a3 & 1u) != 0u) {
                 uint h = c >> pc.a2;
                 uint d0 = (m * (ch >> pc.a2) + h) * 4u;
                 y += x3 * b2f.f[d0] + x2 * b2f.f[d0 + 1u] + x1 * b2f.f[d0 + 2u] + x0 * b2f.f[d0 + 3u];

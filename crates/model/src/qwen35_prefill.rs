@@ -17,6 +17,7 @@ use crate::qwen35_gpu::{DenseW, Q35BlockW, Q35FfnW, Q35MixerW, Q35MtpW};
 
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
+pub(crate) const PF_MAX_SEGS: usize = 256;
 
 fn mm_fmt(c: Canonical) -> Option<u32> {
     Some(canonical_mm_fmt(c))
@@ -116,6 +117,7 @@ pub(crate) struct Qwen35Prefill {
     cfg: Qwen35Config,
     ctx: u32,
     n_cap: usize,
+    chunk_override: Option<usize>,
     gdn_snap_stride: u32,
     bufs: Vec<Buf>,
     pipes: Vec<Pipe>,
@@ -172,8 +174,9 @@ impl Qwen35Prefill {
         let dummy = &keep[i_dummy];
         let tab = &keep[i_tab];
 
-        // Frame: [pos0, live_slot, n_state_slots, chunk_n | mrope_flag, mode, _, _, _, (t,y,x)*n_cap]
-        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3)?;
+        // Frame: [pos0, live_slot, n_state_slots, chunk_n | flags, mrope_flag, n_segs, seg_table_off, _,
+        //         (t,y,x)*n_cap, (seg_off, seg_len, 0, 0)*PF_MAX_SEGS]
+        let i_pf_frame = alloc_f32(&mut bufs, gpu, 8 + n_cap * 3 + PF_MAX_SEGS * 4)?;
         let i_pf_h = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_h_norm = alloc_f32(&mut bufs, gpu, n_cap * e)?;
         let i_pf_tok_emb = alloc_f32(&mut bufs, gpu, n_cap * e)?;
@@ -609,6 +612,7 @@ impl Qwen35Prefill {
             cfg: cfg.clone(),
             ctx,
             n_cap,
+            chunk_override: None,
             gdn_snap_stride,
             bufs,
             pipes,
@@ -621,19 +625,61 @@ impl Qwen35Prefill {
     }
 
     pub fn chunk_cap(&self) -> usize {
+        self.chunk_override.map(|c| c.clamp(8, self.n_cap)).unwrap_or(self.n_cap)
+    }
+
+    pub fn n_cap(&self) -> usize {
         self.n_cap
+    }
+
+    pub fn seg_table_off(&self) -> usize {
+        8 + self.n_cap * 3
+    }
+
+    pub fn set_chunk_override(&mut self, cap: Option<usize>) {
+        self.chunk_override = cap;
     }
 
     pub fn buf(&self, idx: usize) -> &Buf {
         &self.bufs[idx]
     }
 
-    pub fn run_chunk(&self, gpu: &Gpu, _pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
+    pub fn run_chunk(&self, gpu: &Gpu, pos0: usize, n: usize, with_mtp: bool) -> Result<f64> {
+        self.run_chunk_inner(gpu, pos0, n, with_mtp, None)
+    }
+
+    /// Submit a read-only segmented multi-question prefill batch sharing `[0..pos0)` without mutating
+    /// recurrent/conv/prefix KV state. Caller copies per-segment final hidden rows from `i_pf_h`.
+    pub fn run_chunk_segmented(
+        &self,
+        gpu: &Gpu,
+        pos0: usize,
+        n: usize,
+        n_segs: usize,
+        max_seg_len: usize,
+    ) -> Result<f64> {
+        self.run_chunk_inner(gpu, pos0, n, false, Some((n_segs as u32, max_seg_len as u32)))
+    }
+
+    fn run_chunk_inner(
+        &self,
+        gpu: &Gpu,
+        _pos0: usize,
+        n: usize,
+        with_mtp: bool,
+        seg_opt: Option<(u32, u32)>,
+    ) -> Result<f64> {
+        let is_seg = seg_opt.is_some();
+        let (n_segs, max_seg_len) = seg_opt.unwrap_or((1, 0));
         let n32 = n as u32;
         let use_lg = n >= 256;
         let bn_moe = if n >= 512 { PF_MOE_BN_LARGE } else { PF_MOE_BN_SMALL };
-        let steps_iter = self.trunk_steps.iter().chain(if with_mtp { self.mtp_steps.iter() } else { [].iter() });
-        let cap = self.trunk_steps.len() + if with_mtp { self.mtp_steps.len() } else { 0 };
+        let steps_iter = self
+            .trunk_steps
+            .iter()
+            .filter(|st| !is_seg || !matches!(st, PfStep::CopyLast { .. }))
+            .chain(if !is_seg && with_mtp { self.mtp_steps.iter() } else { [].iter() });
+        let cap = self.trunk_steps.len() + if !is_seg && with_mtp { self.mtp_steps.len() } else { 0 };
         let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(cap);
         let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(cap);
 
@@ -658,7 +704,8 @@ impl Qwen35Prefill {
                 }
                 PfStep::Op { pi, push, gx, gy_is_n, bar } => {
                     pushes.push(push.clone());
-                    meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, 1, *bar));
+                    let gz = if is_seg && !*gy_is_n { n_segs } else { 1 };
+                    meta.push((*pi, *gx, if *gy_is_n { n32 } else { 1 }, gz, *bar));
                 }
                 PfStep::OpScaled { pi, push, gx, n_mult, bar } => {
                     pushes.push(push.clone());
@@ -676,10 +723,10 @@ impl Qwen35Prefill {
                         n_k_heads: nk,
                         conv_dim,
                         snap_stride: self.gdn_snap_stride,
-                        n_tokens: n32,
+                        n_tokens: if is_seg { 0 } else { n32 },
                     };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, nv, 2, 1, *bar));
+                    meta.push((*pi, nv, 2, if is_seg { n_segs } else { 1 }, *bar));
                 }
                 PfStep::Fa { pi, attn_idx, bar } => {
                     let pc = PcQ4QsaFa {
@@ -687,13 +734,15 @@ impl Qwen35Prefill {
                         ctx: self.ctx,
                         n_head: nh,
                         n_kv: nkv,
-                        n_tokens: n32,
+                        n_tokens: if is_seg { 0 } else { n32 },
                         scale: attn_scale,
                         mask_stride: 0,
                         tmask_stride: 0,
                     };
+                    let gx = if is_seg { max_seg_len.div_ceil(32) } else { n32.div_ceil(32) };
+                    let gz = if is_seg { n_segs } else { 1 };
                     pushes.push(bytemuck::bytes_of(&pc).to_vec());
-                    meta.push((*pi, n32.div_ceil(32), nh, 1, *bar));
+                    meta.push((*pi, gx, nh, gz, *bar));
                 }
                 PfStep::MoeSort { pi, k_exp, n_exp, inv_off, bar } => {
                     pushes.push(q4_op_push(PF_OP_MOE_SORT_TILES, n32 * *k_exp, *n_exp, bn_moe, *inv_off, 0, 0.0, 0.0));

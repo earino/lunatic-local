@@ -12,6 +12,9 @@ using namespace metal;
 #ifndef SPEC_1
 #define SPEC_1 1u
 #endif
+#ifndef SPEC_2
+#define SPEC_2 0u
+#endif
 constexpr constant uint SPEC_OP = SPEC_0;
 constexpr constant uint BATCH_M = SPEC_1;
 
@@ -618,7 +621,12 @@ kernel void main0(
             return;
         }
 
+#if SPEC_2 != 0u
+        bool is_seg = ((pc.a3 & 32u) != 0u);
+        if (BATCH_M == 0u && !is_seg && (pc.a3 & 8u) != 0u) {
+#else
         if (BATCH_M == 0u && (pc.a3 & 8u) != 0u) {
+#endif
             // Fast state-commit pass for parallel prefill conv (gy=1).
             // When pc.a2 == 0: updates live conv_state[so..so+2] from last 3 tokens.
             // When pc.a2 != 0: writes rollback snapshots (m+1)*pc.a2 + so for m=0..n_tok without touching live state!
@@ -645,6 +653,22 @@ kernel void main0(
             return;
         }
 
+#if SPEC_2 != 0u
+        uint m_begin = (BATCH_M == 0u && !is_seg) ? (wg_id.y * 32u) : 0u;
+        uint m_end = (BATCH_M == 0u) ? (is_seg ? n_tok : min(m_begin + 32u, n_tok)) : BATCH_M;
+        if (m_begin >= n_tok) { return; }
+
+        float p0 = 0.0, p1 = 0.0, p2 = 0.0;
+        float x0, x1, x2;
+        if (m_begin == 0u) {
+            p0 = b3f[so];
+            p1 = b3f[so + 1u];
+            p2 = b3f[so + 2u];
+            x0 = p0;
+            x1 = p1;
+            x2 = p2;
+        } else {
+#else
         uint m_begin = (BATCH_M == 0u) ? (wg_id.y * 32u) : 0u;
         uint m_end = (BATCH_M == 0u) ? min(m_begin + 32u, n_tok) : BATCH_M;
         if (m_begin >= n_tok) { return; }
@@ -655,6 +679,7 @@ kernel void main0(
             x1 = b3f[so + 1u];
             x2 = b3f[so + 2u];
         } else {
+#endif
             uint ma = m_begin - 3u, mb = m_begin - 2u, mc = m_begin - 1u;
             if (sum8) {
                 uint ba = ma * 8u * ch + c, bb = mb * 8u * ch + c, bc = mc * 8u * ch + c;
@@ -673,6 +698,11 @@ kernel void main0(
         uint wo = c * 4u;
         float w0 = b1f[wo], w1 = b1f[wo + 1u], w2 = b1f[wo + 2u], w3 = b1f[wo + 3u];
         for (uint m = m_begin; m < m_end; ++m) {
+#if SPEC_2 != 0u
+            if (is_seg && b3u[pc.a2 + m] == 0u) {
+                x0 = p0; x1 = p1; x2 = p2;
+            }
+#endif
             float x3;
             if (sum8) {
                 uint base = m * 8u * ch + c;
@@ -682,7 +712,11 @@ kernel void main0(
                 x3 = b0f[m * ch + c];
             }
             float y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3;
+#if SPEC_2 != 0u
+            if (!is_seg && (pc.a3 & 1u) != 0u) {
+#else
             if ((pc.a3 & 1u) != 0u) {
+#endif
                 uint h = c >> pc.a2;
                 uint d0 = (m * (ch >> pc.a2) + h) * 4u;
                 y += x3 * b2f[d0] + x2 * b2f[d0 + 1u] + x1 * b2f[d0 + 2u] + x0 * b2f[d0 + 3u];

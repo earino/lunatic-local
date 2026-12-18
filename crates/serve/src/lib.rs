@@ -1308,6 +1308,38 @@ impl Engine {
         }
     }
 
+    /// Evaluate multiple independent `suffixes` sharing a common `prefix` in a segmented forward sweep when supported.
+    /// Falls back sequentially to `eval_logits` on architectures/backends without segmented batching.
+    pub fn eval_logits_batch(&mut self, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        anyhow::ensure!(!suffixes.iter().any(|s| s.is_empty()), "empty suffix in eval_logits_batch");
+        #[cfg(feature = "vulkan")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Vulkan { g, gpu, graph, .. } = &mut self.backend {
+            match graph {
+                ModelGraph::Qwen4(q4, _) => return q4.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Qwen35(q35, _) => return q35.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Flint(fl) => return fl.eval_logits_batch(gpu, prefix, suffixes),
+                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Qwen(_, _) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(suffixes.len());
+        let mut total_cached = 0usize;
+        for suf in suffixes {
+            let mut full_ids = Vec::with_capacity(prefix.len() + suf.len());
+            full_ids.extend_from_slice(prefix);
+            full_ids.extend_from_slice(suf);
+            let (logits, hit) = self.eval_logits(&full_ids)?;
+            total_cached += hit;
+            out.push(logits);
+        }
+        Ok((out, total_cached))
+    }
+
     pub fn is_stop_token(&self, t: u32) -> bool {
         t == self.tok.eos() || self.extra_stops.contains(&t)
     }

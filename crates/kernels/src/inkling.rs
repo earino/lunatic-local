@@ -571,6 +571,23 @@ pub fn pipe_ink_op_spec(gpu: &Gpu, op: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &B
 /// Specialized `ink_ops` pipeline for batched `m`-token execution (spec consts: 0=op, 1=batch_m).
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b3: &Buf, b4: &Buf, b5: &Buf) -> Result<Pipe> {
+    pipe_ink_op_m_ex(gpu, op, m, 0, b0, b1, b2, b3, b4, b5)
+}
+
+/// Specialized `ink_ops` pipeline with optional segmented short-conv spec const (`SPEC_2 = seg_mode`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_ink_op_m_ex(
+    gpu: &Gpu,
+    op: u32,
+    m: u32,
+    seg_mode: u32,
+    b0: &Buf,
+    b1: &Buf,
+    b2: &Buf,
+    b3: &Buf,
+    b4: &Buf,
+    b5: &Buf,
+) -> Result<Pipe> {
     // `LUNATIC_INK_OPS_NATIVE` (default ON): native Metal port of `ink_ops.comp`.
     // `=0` reverts to the SPIRV-Cross path (restores the pre-native numerics/canaries).
     static NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -579,10 +596,15 @@ pub fn pipe_ink_op_m(gpu: &Gpu, op: u32, m: u32, b0: &Buf, b1: &Buf, b2: &Buf, b
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true)
     });
-    if native {
-        gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+    let spec: &[(u32, u32)] = if seg_mode != 0 {
+        &[(0, op), (1, m), (2, seg_mode)]
     } else {
-        gpu.new_pipe(INK_OPS_SC_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, &[(0, op), (1, m)])
+        &[(0, op), (1, m)]
+    };
+    if native {
+        gpu.new_pipe(INK_OPS_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, spec)
+    } else {
+        gpu.new_pipe(INK_OPS_SC_SPV, &[b0, b1, b2, b3, b4, b5], 32, 256, spec)
     }
 }
 

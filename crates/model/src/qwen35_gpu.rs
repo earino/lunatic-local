@@ -21,7 +21,7 @@ use std::cell::Cell;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 use crate::qwen35::{Qwen35Config, Qwen35Ffn};
-use crate::qwen35_prefill::Qwen35Prefill;
+use crate::qwen35_prefill::{Qwen35Prefill, PF_MAX_SEGS};
 use crate::sample::{sample as sample_logits, Rng, SampleCfg};
 use crate::suffix::{suffix_enabled, SuffixDrafter};
 
@@ -665,6 +665,7 @@ pub struct Qwen35Gpu {
     cmd_m1: RecordedCmd,
     cmd_m2: Option<RecordedCmd>,
     cmd_out_head: RecordedCmd,
+    cmd_out_logits_m1: RecordedCmd,
     cmd_lm_full_m1: Option<RecordedCmd>,
     cmd_ver_q6kp_m4: Option<RecordedCmd>,
     i_ver_h4: usize,
@@ -1300,6 +1301,30 @@ impl Qwen35Gpu {
             record(&st, &pipes)?
         };
 
+        // Standalone M=1 full-logits output head (no wasted argmax)
+        let cmd_out_logits_m1 = {
+            let mut st = Vec::new();
+            let d = &keep[i_dummy];
+            let p_on = push_pipe(&mut pipes, pipe_q4_op(gpu, Q4_OP_RMS_NORM_Q, 1, &keep[i_h], &keep[i_output_norm], &keep[i_h_norm], &keep[i_cur_q8], &keep[i_cur_sa], d)?);
+            st.push(Q35Step(p_on, q4_op_push(Q4_OP_RMS_NORM_Q, e as u32, 0, 0, 0, 0, eps, 0.0), 1, 1, false));
+            if let Some(lo2_u32) = q6kp_lo2_u32 {
+                let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
+                let pcb = bytemuck::bytes_of(&pc).to_vec();
+                let (c, p, q8, sa, xm, up, met, lg) = (
+                    &keep[w_lm_head.ci], &keep[w_lm_head.pi], &keep[i_cur_q8], &keep[i_cur_sa],
+                    &keep[i_q6kp_xm], &keep[i_q6kp_up], &keep[i_q6kp_met], &keep[i_logits],
+                );
+                let pxm = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_XMETA, 1, c, p, q8, sa, xm, up, met, lg)?);
+                let pfl = push_pipe(&mut pipes, pipe_q6kp_op(gpu, Q6KP_OP_FULL_LOGITS, 1, c, p, q8, sa, xm, up, met, lg)?);
+                st.push(Q35Step(pxm, pcb.clone(), 1, 1, true));
+                st.push(Q35Step(pfl, pcb, (vocab as u32).div_ceil(4), 1, true));
+            } else {
+                let (plm, pulm, gxlm, gylm) = w_lm_head.pipe_m(gpu, &keep, &mut pipes, 1, i_h_norm, i_cur_q8, i_cur_sa, i_logits, dec_aux)?;
+                st.push(Q35Step(plm, pulm, gxlm, gylm, true));
+            }
+            record(&st, &pipes)?
+        };
+
         // Full-logits Q6KP command buffer (only submitted by step_logits / eval_logits / temp > 0!)
         let cmd_lm_full_m1 = if let Some(lo2_u32) = q6kp_lo2_u32 {
             let pc = PcQ6kp { n_rows: vocab as u32, k: e as u32, lo2_off_u32: lo2_u32, pad: 0 };
@@ -1450,6 +1475,7 @@ impl Qwen35Gpu {
             cmd_m1,
             cmd_m2,
             cmd_out_head,
+            cmd_out_logits_m1,
             cmd_lm_full_m1,
             cmd_ver_q6kp_m4,
             i_ver_h4,
@@ -1571,11 +1597,27 @@ impl Qwen35Gpu {
         Ok(())
     }
 
+    pub fn set_prefill_chunk_cap(&mut self, cap: Option<usize>) {
+        if let Some(ref mut pf) = self.prefill {
+            pf.set_chunk_override(cap);
+        }
+    }
+
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<usize> {
+        self.restore_prefix_or_reset_ex(gpu, prompt, with_mtp, false)
+    }
+
+    fn restore_prefix_or_reset_ex(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        with_mtp: bool,
+        allow_exact_state_only: bool,
+    ) -> Result<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
-            if l == 0 || l >= prompt.len() {
+            if l == 0 || l > prompt.len() || (l == prompt.len() && !allow_exact_state_only) {
                 continue;
             }
             if with_mtp && self.has_mtp && !ps.has_mtp_h {
@@ -1676,6 +1718,10 @@ impl Qwen35Gpu {
     }
 
     fn prefill_fast(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool) -> Result<(u32, f64)> {
+        self.prefill_fast_ex(gpu, tokens, with_mtp, true)
+    }
+
+    fn prefill_fast_ex(&mut self, gpu: &Gpu, tokens: &[u32], with_mtp: bool, run_out_head: bool) -> Result<(u32, f64)> {
         let e = self.cfg.n_embd as usize;
         let mut pos = self.tok_hist.len();
         if pos + tokens.len() > self.ctx as usize {
@@ -1706,6 +1752,9 @@ impl Qwen35Gpu {
             pos += chunk_n;
             off += chunk_n;
         }
+        if !run_out_head {
+            return Ok((0, total_secs));
+        }
         total_secs += gpu.submit_recorded(&self.cmd_out_head)?;
         let mut pred = [0u32; 1];
         gpu.read_buf(&self.keep[self.i_argmax], bytemuck::cast_slice_mut(&mut pred))?;
@@ -1716,12 +1765,12 @@ impl Qwen35Gpu {
         if prefix.len() < 16 {
             return Ok(0);
         }
-        let hit = self.restore_prefix_or_reset(gpu, prefix, false)?;
+        let hit = self.restore_prefix_or_reset_ex(gpu, prefix, false, true)?;
         let suffix = &prefix[hit..];
         if !suffix.is_empty() {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 {
-                let _ = self.prefill_fast(gpu, suffix, false)?;
+                let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
                     let _ = self.step(gpu, tok, pos0 + i as u32)?;
@@ -1740,15 +1789,208 @@ impl Qwen35Gpu {
         let suffix = &ids[hit..];
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 {
-            let _ = self.prefill_fast(gpu, suffix, false)?;
-        } else {
+            let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
+            let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+        } else if !suffix.is_empty() {
             for (i, &tok) in suffix.iter().enumerate() {
                 let _ = self.step(gpu, tok, pos0 + i as u32)?;
             }
         }
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
-        self.read_full_logits(gpu, &mut logits)?;
+        if self.prefill.is_some() && suffix.len() >= 8 {
+            gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+        } else {
+            self.read_full_logits(gpu, &mut logits)?;
+        }
         Ok((logits, hit))
+    }
+
+    /// Evaluate multiple independent `suffixes` sharing a common `prefix` in segmented read-only
+    /// prefill passes (`Q` questions share `prefix` state without mutating GDN/conv/prefix KV).
+    pub fn eval_logits_batch(
+        &mut self,
+        gpu: &Gpu,
+        prefix: &[u32],
+        suffixes: &[&[u32]],
+    ) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        let pos0 = prefix.len();
+        if pos0 >= self.ctx as usize || suffixes.iter().any(|s| pos0 + s.len() > self.ctx as usize) {
+            bail!("prompt exceeds ctx {}", self.ctx);
+        }
+        if self.prefill.is_none() || suffixes.len() <= 1 || prefix.is_empty() {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_cached = 0usize;
+            for suf in suffixes {
+                let mut full = Vec::with_capacity(prefix.len() + suf.len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suf);
+                let (logits, hit) = self.eval_logits(gpu, &full)?;
+                total_cached += hit;
+                out.push(logits);
+            }
+            return Ok((out, total_cached));
+        }
+
+        let ensure_prefix_live = |this: &mut Self| -> Result<()> {
+            if this.live_slot != 0
+                || this.tok_hist.as_slice() != prefix
+                || this.gpu_kv_tokens.as_slice() != prefix
+                || this.mrope_delta.get() != 0
+            {
+                if prefix.len() >= 16 {
+                    let _ = this.prime_prefix(gpu, prefix)?;
+                } else {
+                    let hit = this.restore_prefix_or_reset_ex(gpu, prefix, false, true)?;
+                    let tail = &prefix[hit..];
+                    if !tail.is_empty() {
+                        let p0 = this.tok_hist.len() as u32;
+                        if tail.len() >= 8 {
+                            let _ = this.prefill_fast_ex(gpu, tail, false, false)?;
+                        } else {
+                            for (i, &tok) in tail.iter().enumerate() {
+                                let _ = this.step(gpu, tok, p0 + i as u32)?;
+                            }
+                        }
+                    }
+                }
+            }
+            if this.tok_hist.as_slice() != prefix {
+                bail!(
+                    "prefix state mismatch after prime_prefix (got {} vs {})",
+                    this.tok_hist.len(),
+                    prefix.len()
+                );
+            }
+            Ok(())
+        };
+        ensure_prefix_live(self)?;
+
+        let (chunk_cap, n_cap, seg_table_off) = {
+            let pf = self.prefill.as_ref().unwrap();
+            (pf.chunk_cap(), pf.n_cap(), pf.seg_table_off())
+        };
+        // Keep segmented sub-batches <= 511 so `bn_moe` stays at PF_MOE_BN_SMALL (matching single-question `eval_logits`).
+        let eff_chunk_cap = chunk_cap.min(n_cap).min(511);
+        let ctx_total = self.ctx as usize;
+        let fits_alone = |len: usize| -> bool { len > 0 && len <= eff_chunk_cap && pos0 + len <= ctx_total };
+
+        let e = self.cfg.n_embd as usize;
+        let vocab = self.cfg.vocab_size as usize;
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut total_cached = 0usize;
+        let mut idx = 0usize;
+
+        while idx < suffixes.len() {
+            if !fits_alone(suffixes[idx].len()) {
+                let mut full = Vec::with_capacity(pos0 + suffixes[idx].len());
+                full.extend_from_slice(prefix);
+                full.extend_from_slice(suffixes[idx]);
+                let (logits, hit) = self.eval_logits(gpu, &full)?;
+                results[idx] = Some(logits);
+                total_cached += hit;
+                idx += 1;
+                continue;
+            }
+
+            let mut sub_indices: Vec<usize> = Vec::new();
+            let mut sub_n = 0usize;
+            let mut sub_max_len = 0usize;
+            while idx < suffixes.len() && sub_indices.len() < PF_MAX_SEGS {
+                let len_j = suffixes[idx].len();
+                if len_j == 0 {
+                    break;
+                }
+                let new_n = sub_n + len_j;
+                if new_n > eff_chunk_cap || pos0 + new_n > ctx_total {
+                    break;
+                }
+                sub_indices.push(idx);
+                sub_n = new_n;
+                sub_max_len = sub_max_len.max(len_j);
+                idx += 1;
+            }
+
+            ensure_prefix_live(self)?;
+            let q_sub = sub_indices.len();
+            let mut embs = vec![0.0f32; sub_n * e];
+            let mut frame_buf = vec![0u32; seg_table_off + q_sub * 4];
+            frame_buf[0] = pos0 as u32;
+            frame_buf[1] = self.live_slot as u32;
+            frame_buf[2] = self.n_state_slots as u32;
+            frame_buf[3] = (sub_n as u32) | 0x8000_0000 | 0x4000_0000 | 0x2000_0000;
+            frame_buf[4] = 2;
+            frame_buf[5] = q_sub as u32;
+            frame_buf[6] = seg_table_off as u32;
+            frame_buf[7] = 0;
+
+            let mut cur_off = 0usize;
+            let mut seg_ends = Vec::with_capacity(q_sub);
+            for (qi, &orig_idx) in sub_indices.iter().enumerate() {
+                let suf = suffixes[orig_idx];
+                let seg_len = suf.len();
+                let stab = seg_table_off + qi * 4;
+                frame_buf[stab] = cur_off as u32;
+                frame_buf[stab + 1] = seg_len as u32;
+                frame_buf[stab + 2] = 0;
+                frame_buf[stab + 3] = 0;
+                for (local_j, &tok) in suf.iter().enumerate() {
+                    let gtok = cur_off + local_j;
+                    self.embed_token(tok, &mut embs[gtok * e..(gtok + 1) * e]);
+                    let rp = (pos0 + local_j) as u32;
+                    let mb = 8 + gtok * 3;
+                    frame_buf[mb] = rp;
+                    frame_buf[mb + 1] = rp;
+                    frame_buf[mb + 2] = rp;
+                }
+                seg_ends.push(cur_off + seg_len - 1);
+                cur_off += seg_len;
+            }
+
+            self.gpu_kv_tokens.truncate(pos0);
+            self.gpu_mtp_kv_tokens.truncate(pos0);
+            {
+                let pf = self.prefill.as_ref().unwrap();
+                gpu.write_buf(pf.buf(pf.i_pf_h), bytemuck::cast_slice(&embs))?;
+                gpu.write_buf(pf.buf(pf.i_pf_frame), bytemuck::cast_slice(&frame_buf))?;
+                let _ = pf.run_chunk_segmented(gpu, pos0, sub_n, q_sub, sub_max_len)?;
+            }
+
+            let e_bytes = (e * 4) as u64;
+            for (qi, &orig_idx) in sub_indices.iter().enumerate() {
+                let end_tok = seg_ends[qi];
+                {
+                    let pf = self.prefill.as_ref().unwrap();
+                    gpu.run_items(
+                        &[Item::Copy(
+                            pf.buf(pf.i_pf_h),
+                            end_tok as u64 * e_bytes,
+                            &self.keep[self.i_h],
+                            0,
+                            e_bytes,
+                        )],
+                        1,
+                    )?;
+                }
+                let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+                let mut logits = vec![0.0f32; vocab];
+                gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
+                results[orig_idx] = Some(logits);
+                total_cached += pos0;
+            }
+        }
+
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| v.ok_or_else(|| anyhow::anyhow!("missing logits for segment {i}")))
+            .collect::<Result<Vec<_>>>()
+            .map(|out| (out, total_cached))
     }
 
     /// Attach optional OpenAI `"prediction"` tokens (`BurstEdit`) for the next generation call.

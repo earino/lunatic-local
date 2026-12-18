@@ -62,11 +62,23 @@ kernel void main0(
 
     if (pc.op == ATTEND_PREFILL && pc.hd == 256u) {
 
-        uint pos0     = pc.pos & 0xFFFFu;
-        uint l_main   = (pc.pos >> 24u) & 0xFu;
-        uint parent_b = pc.pos >> 28u;
+        bool is_seg   = (pc.pos == 0xFFFFFFFEu);
+        device const uint* fr = reinterpret_cast<device const uint*>(scr);
+        uint pos0     = is_seg ? fr[0] : (pc.pos & 0xFFFFu);
+        uint l_main   = is_seg ? 0u : ((pc.pos >> 24u) & 0xFu);
+        uint parent_b = is_seg ? 0u : (pc.pos >> 28u);
         // When `l_main == 0` (standard prefill chunk, e.g. `n_tok == 512 = 0x0200`), bits `16..31` hold full 16-bit `n_tok`!
-        uint n_tok    = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
+        uint seg_off  = 0u;
+        uint n_tok;
+        if (is_seg) {
+            uint n_segs = fr[5];
+            if (wg_id.z >= n_segs) return;
+            uint stab = fr[6] + wg_id.z * 4u;
+            seg_off = fr[stab];
+            n_tok   = fr[stab + 1u];
+        } else {
+            n_tok = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
+        }
         uint q_tile   = wg_id.x / pc.n_heads;
         uint h      = wg_id.x - q_tile * pc.n_heads;
         uint q_base = q_tile * 32u;
@@ -92,8 +104,9 @@ kernel void main0(
             uint qr = idx >> 8u;
             uint qc = idx & 255u;
             uint gt = q_base + qr;
+            uint g_tok = seg_off + gt;
             sh_q[qr * STRIDE_H + qc] = (gt < n_tok)
-                ? half(A[(gt * 2u * q_stride) + h * 256u + qc] * pc.scale)
+                ? half(A[(g_tok * 2u * q_stride) + h * 256u + qc] * pc.scale)
                 : 0.0h;
         }
         if (t < 32u) {
@@ -126,8 +139,9 @@ kernel void main0(
                 uint kr = idx4 >> 6u;
                 uint kc = (idx4 & 63u) * 4u;
                 uint kp = k0 + kr;
+                uint kp_phys = (is_seg && kp >= pos0) ? (pos0 + seg_off + (kp - pos0)) : kp;
                 half4 kv4 = (kp < max_kv)
-                    ? *reinterpret_cast<device const half4*>(K_h + (kp * kvw + kvh * 256u + kc))
+                    ? *reinterpret_cast<device const half4*>(K_h + (kp_phys * kvw + kvh * 256u + kc))
                     : half4(0.0h);
                 *reinterpret_cast<threadgroup half4*>(sh_kv + kr * STRIDE_H + kc) = kv4;
             }
@@ -199,8 +213,9 @@ kernel void main0(
                 uint vr = idx4 >> 6u;
                 uint vc = (idx4 & 63u) * 4u;
                 uint vp = k0 + vr;
+                uint vp_phys = (is_seg && vp >= pos0) ? (pos0 + seg_off + (vp - pos0)) : vp;
                 half4 vv4 = (vp < max_kv)
-                    ? *reinterpret_cast<device const half4*>(V_h + (vp * kvw + kvh * 256u + vc))
+                    ? *reinterpret_cast<device const half4*>(V_h + (vp_phys * kvw + kvh * 256u + vc))
                     : half4(0.0h);
                 *reinterpret_cast<threadgroup half4*>(sh_kv + vr * STRIDE_H + vc) = vv4;
             }
@@ -225,6 +240,8 @@ kernel void main0(
         device half* O_h = reinterpret_cast<device half*>(O);
         uint gr0 = q_base + q0 + tr0;
         uint gr1 = q_base + q0 + tr1;
+        uint g_tok0 = seg_off + gr0;
+        uint g_tok1 = seg_off + gr1;
         float inv0 = (gr0 < n_tok && sh_l[q0 + tr0] > 0.0f) ? (1.0f / sh_l[q0 + tr0]) : 0.0f;
         float inv1 = (gr1 < n_tok && sh_l[q0 + tr1] > 0.0f) ? (1.0f / sh_l[q0 + tr1]) : 0.0f;
         #pragma unroll
@@ -232,14 +249,14 @@ kernel void main0(
             uint col0 = d0 + d8 * 8u + tc0;
             uint col1 = d0 + d8 * 8u + tc1;
             if (gr0 < n_tok) {
-                float gv = A[(gr0 * 2u * q_stride) + q_stride + h * 256u + col0];
+                float gv = A[(g_tok0 * 2u * q_stride) + q_stride + h * 256u + col0];
                 float sig = 1.0f / (1.0f + exp(-gv));
-                O_h[(gr0 * pc.n_heads + h) * 256u + col0] = half(o_acc[d8].thread_elements()[0] * inv0 * sig);
+                O_h[(g_tok0 * pc.n_heads + h) * 256u + col0] = half(o_acc[d8].thread_elements()[0] * inv0 * sig);
             }
             if (gr1 < n_tok) {
-                float gv = A[(gr1 * 2u * q_stride) + q_stride + h * 256u + col1];
+                float gv = A[(g_tok1 * 2u * q_stride) + q_stride + h * 256u + col1];
                 float sig = 1.0f / (1.0f + exp(-gv));
-                O_h[(gr1 * pc.n_heads + h) * 256u + col1] = half(o_acc[d8].thread_elements()[1] * inv1 * sig);
+                O_h[(g_tok1 * pc.n_heads + h) * 256u + col1] = half(o_acc[d8].thread_elements()[1] * inv1 * sig);
             }
         }
         return;
@@ -249,12 +266,26 @@ kernel void main0(
     uint eff_pos = (pc.pos == 0xFFFFFFFFu) ? pos_buf[0] : pc.pos;
     bool is_pf = (pc.op == ATTEND_PREFILL);
     bool is_df = (pc.op == ATTEND_DFLASH);
+    bool is_seg_pf = is_pf && (pc.pos == 0xFFFFFFFEu);
     bool fuse_sigq = (pc.op == ATTEND_SIGMUL_QUANT);
     uint tok = (is_pf || is_df) ? (wg_id.x / pc.n_heads) : 0u;
     uint h   = (is_pf || is_df) ? (wg_id.x - tok * pc.n_heads) : wg_id.x;
+    uint seg_off = 0u;
     uint pos0_df = pc.pos & 0xFFFFu;
     uint ntok_df = pc.pos >> 16u;
+    if (is_seg_pf) {
+        device const uint* fr = reinterpret_cast<device const uint*>(scr);
+        uint n_segs = fr[5];
+        if (wg_id.z >= n_segs) return;
+        uint stab = fr[6] + wg_id.z * 4u;
+        seg_off = fr[stab];
+        uint seg_len = fr[stab + 1u];
+        if (tok >= seg_len) return;
+        pos0_df = fr[0];
+        ntok_df = seg_len;
+    }
     if (is_pf || is_df) eff_pos = pos0_df + tok;
+    uint g_tok = is_seg_pf ? (seg_off + tok) : tok;
     uint rep = pc.n_heads / pc.n_kv;
     uint kvh = h / rep;
     uint hd  = pc.hd;
@@ -269,7 +300,7 @@ kernel void main0(
         float2 q2[MAX_PAIRS_PER_LANE];
         float2 acc2[MAX_PAIRS_PER_LANE];
         uint q_stride = pc.n_heads * hd;
-        uint qb = is_pf ? (tok * 2u * q_stride + h * hd) : (is_df ? (tok * q_stride + h * hd) : (h * hd));
+        uint qb = is_pf ? (g_tok * 2u * q_stride + h * hd) : (is_df ? (tok * q_stride + h * hd) : (h * hd));
         for (uint c = 0u; c < n_pairs; ++c) {
             uint d0 = (c * 32u + lane) * 2u;
             q2[c]   = float2(A[qb + d0], A[qb + d0 + 1u]) * pc.scale;
@@ -279,7 +310,8 @@ kernel void main0(
         float m_w = -3.4e38f;
         float l_w = 0.0f;
         for (uint p = kv_start + warp; p < kv_len; p += 8u) {
-            uint row_u = p * kvw2 + kvh2;
+            uint kp_phys = (is_seg_pf && p >= pos0_df) ? (pos0_df + seg_off + (p - pos0_df)) : p;
+            uint row_u = kp_phys * kvw2 + kvh2;
             float dot_p = 0.0f;
             for (uint c = 0u; c < n_pairs; ++c) {
                 float2 kv = float2(as_type<half2>(K[row_u + c * 32u + lane]));
@@ -375,7 +407,7 @@ kernel void main0(
                 float g0 = 1.0f / (1.0f + exp(-A[gb + 0u]));
                 float g1 = 1.0f / (1.0f + exp(-A[gb + 1u]));
                 device half2* O_h2 = reinterpret_cast<device half2*>(O);
-                O_h2[(tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l * g0), half(o_all.y * inv_l * g1));
+                O_h2[(g_tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l * g0), half(o_all.y * inv_l * g1));
             } else if (is_df) {
                 device half2* O_h2 = reinterpret_cast<device half2*>(O);
                 O_h2[(tok * pc.n_heads + h) * hd2 + t] = half2(half(o_all.x * inv_l), half(o_all.y * inv_l));

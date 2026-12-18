@@ -77,7 +77,18 @@ void main() {
     uint col_id = lane & 15u;  // 0..15 (RDNA3 WMMA col)
     uint row_half = lane >> 4u;// 0..1  (RDNA3 WMMA row_half)
 
-    uint N = (pc.n_tokens > 0u) ? pc.n_tokens : (fr.u[3] & 0x7FFFFFFFu);
+    uint n_segs = ((fr.u[3] & 0x40000000u) != 0u) ? fr.u[5] : 0u;
+    uint raw_n = (pc.n_tokens > 0u) ? pc.n_tokens : fr.u[3];
+    bool ro_verify = (n_segs > 0u) || ((raw_n & 0x20000000u) != 0u);
+    uint tok_off = 0u;
+    uint N = raw_n & 0x0FFFFFFFu;
+    if (n_segs > 0u) {
+        uint seg_idx = gl_WorkGroupID.z;
+        if (seg_idx >= n_segs) { return; }
+        uint stab = fr.u[6] + seg_idx * 4u;
+        tok_off = fr.u[stab];
+        N = fr.u[stab + 1u];
+    }
     if (N == 0u) { return; }
 
     uint live_slot = fr.u[1];
@@ -110,7 +121,7 @@ void main() {
         uint clen = min(C, N - c0);
 
         if (tid < C) {
-            uint t = c0 + tid;
+            uint t = tok_off + c0 + tid;
             sh_G[tid] = (tid < clen) ? gb.f[t * (2u * pc.n_v_heads) + h] : 0.0;
             sh_beta[tid] = (tid < clen) ? gb.f[t * (2u * pc.n_v_heads) + pc.n_v_heads + h] : 0.0;
         }
@@ -121,7 +132,7 @@ void main() {
         for (uint i = sg; i < C; i += 8u) {
             uint dst = i * SD;
             if (i < clen) {
-                uint qb = (c0 + i) * pc.conv_dim + kh * D;
+                uint qb = (tok_off + c0 + i) * pc.conv_dim + kh * D;
                 uint kb = qb + key_dim;
                 vec2 q0 = (QKV_F16 != 0u) ? unpackHalf2x16(qkvu.u[(qb >> 1u) + lane])       : vec2(qkv.f[qb + lane * 2u],       qkv.f[qb + lane * 2u + 1u]);
                 vec2 q1 = (QKV_F16 != 0u) ? unpackHalf2x16(qkvu.u[(qb >> 1u) + 32u + lane]) : vec2(qkv.f[qb + (32u + lane) * 2u], qkv.f[qb + (32u + lane) * 2u + 1u]);
@@ -223,7 +234,7 @@ void main() {
             sh_k[dst_d + 32u + lane] = f16vec2(vec2(sh_k[dst_d + 32u + lane]) * beG);
             uint dst_v = i * SV;
             if (i < clen) {
-                uint vb = (c0 + i) * pc.conv_dim + 2u * key_dim + h * D + v0;
+                uint vb = (tok_off + c0 + i) * pc.conv_dim + 2u * key_dim + h * D + v0;
                 vec2 vv = (QKV_F16 != 0u) ? unpackHalf2x16(qkvu.u[(vb >> 1u) + lane]) : vec2(qkv.f[vb + lane * 2u], qkv.f[vb + lane * 2u + 1u]);
                 sh_v[dst_v + lane] = f16vec2(vv * b_i);
             } else {
@@ -295,7 +306,7 @@ void main() {
             [[unroll]] for (uint e = 0u; e < 8u; ++e) {
                 uint row = r0 + row_half + 2u * e;
                 if (row < clen) {
-                    ou.f[(c0 + row) * val_dim + h * D + v0 + col] = o_mat[e] * inv_sqrt_d;
+                    ou.f[(tok_off + c0 + row) * val_dim + h * D + v0 + col] = o_mat[e] * inv_sqrt_d;
                 }
             }
         }
@@ -306,7 +317,7 @@ void main() {
             uint dst = i * SD;
             if (i < clen) {
                 float e_end = exp(G_last - sh_G[i]);
-                uint kb = (c0 + i) * pc.conv_dim + key_dim + kh * D;
+                uint kb = (tok_off + c0 + i) * pc.conv_dim + key_dim + kh * D;
                 vec2 k0 = (QKV_F16 != 0u) ? unpackHalf2x16(qkvu.u[(kb >> 1u) + lane])       : vec2(qkv.f[kb + lane * 2u],       qkv.f[kb + lane * 2u + 1u]);
                 vec2 k1 = (QKV_F16 != 0u) ? unpackHalf2x16(qkvu.u[(kb >> 1u) + 32u + lane]) : vec2(qkv.f[kb + (32u + lane) * 2u], qkv.f[kb + (32u + lane) * 2u + 1u]);
                 float kscale = e_end * inversesqrt(subgroupAdd(dot(k0, k0) + dot(k1, k1)) + 1e-6);
@@ -332,20 +343,22 @@ void main() {
         barrier();
     }
 
-    if (st_f16) {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            [[unroll]] for (uint e = 0u; e < 8u; ++e) {
-                float v0_s = clamp(s_reg[r][e], -65504.0, 65504.0);
-                float v1_s = subgroupShuffleXor(v0_s, 1u);
-                if ((col_id & 1u) == 0u) {
-                    uint idx = st_base + (r * 16u + row_half + 2u * e) * D + st_i0 + col_id;
-                    stu.u[idx >> 1u] = packHalf2x16(vec2(v0_s, v1_s));
+    if (!ro_verify) {
+        if (st_f16) {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                [[unroll]] for (uint e = 0u; e < 8u; ++e) {
+                    float v0_s = clamp(s_reg[r][e], -65504.0, 65504.0);
+                    float v1_s = subgroupShuffleXor(v0_s, 1u);
+                    if ((col_id & 1u) == 0u) {
+                        uint idx = st_base + (r * 16u + row_half + 2u * e) * D + st_i0 + col_id;
+                        stu.u[idx >> 1u] = packHalf2x16(vec2(v0_s, v1_s));
+                    }
                 }
             }
-        }
-    } else {
-        [[unroll]] for (uint r = 0u; r < 4u; ++r) {
-            coopMatStore(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+        } else {
+            [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+                coopMatStore(s_reg[r], st.f, st_base + (r * 16u) * D + st_i0, D, gl_CooperativeMatrixLayoutRowMajor);
+            }
         }
     }
 }

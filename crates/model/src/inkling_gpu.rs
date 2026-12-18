@@ -115,13 +115,22 @@ impl InklingPrefixCache {
         Self { entries: Vec::new(), total_bytes: 0, max_bytes, tick: 0 }
     }
 
-    /// Longest cached strict prefix of `ids`. An entry equal to `ids` is unusable
-    /// (no suffix to prefill, hence no logits for the first generated token).
+    #[cfg(test)]
     fn find_best(&mut self, ids: &[u32]) -> Option<usize> {
+        self.find_best_ex(ids, false, false)
+    }
+
+    /// Longest cached strict prefix of `ids` (or exact match when `allow_exact` is true).
+    /// When `require_draft` is true, entries without a `DsparkGpu` snapshot are skipped so a
+    /// draft-less cache entry (e.g. from `eval_logits_batch`) never leaves stale draft state.
+    fn find_best_ex(&mut self, ids: &[u32], allow_exact: bool, require_draft: bool) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, e) in self.entries.iter().enumerate() {
             let l = e.tokens.len();
-            if l == 0 || l >= ids.len() {
+            if l == 0 || if allow_exact { l > ids.len() } else { l >= ids.len() } {
+                continue;
+            }
+            if require_draft && e.draft.is_none() {
                 continue;
             }
             if ids[..l] == e.tokens[..] && best.map_or(true, |(_, bl)| l > bl) {
@@ -191,7 +200,7 @@ enum PrefillOp {
     F32Gemv { pi: usize, rows: u32, k: u32, x_off: u32, x_stride: u32, bar: bool },
     LoopUp { pi: usize, e: u32, c_off: u32, m_off: u32, d_off: u32, up_strides: u32, bar: bool },
     KvPrep { pi: usize, pc_base: PcInkKvPrep, seq_kv_pages: u32, gx: u32, bar: bool },
-    ShortConv { pi: usize, e: u32, st_off: u32, flags: u32, sc: f32, bar: bool },
+    ShortConv { pi: usize, pi_seg: usize, e: u32, st_off: u32, flags: u32, sc: f32, bar: bool },
     MoeGroup { pi: usize, bar: bool },
     MoeGemm { pi: usize, push: Vec<u8>, gx: u32, bar: bool },
     MiscDense { pi: usize, push: Vec<u8>, gx: u32, mul8: bool, bar: bool },
@@ -228,6 +237,13 @@ struct PrefillPlan {
     i_taps: usize,
 }
 
+#[derive(Clone, Copy)]
+enum PrefillBatchMode {
+    Standard { snap_floats: u32 },
+    MultiSeq { snap_floats: u32, ms_conv_f1: f32 },
+    Segmented { meta_u32_off: u32, n_segs: u32, max_seg_len: u32 },
+}
+
 impl PrefillPlan {
     fn max_tiles(t: usize, tile_m: u32) -> u32 {
         let slots = t * 8;
@@ -235,13 +251,31 @@ impl PrefillPlan {
     }
 
     fn build_pushes(&self, t: usize) -> Vec<Vec<u8>> {
-        self.build_pushes_mode(t, 0, None)
+        self.build_pushes_ex(t, PrefillBatchMode::Standard { snap_floats: 0 })
     }
 
     fn build_pushes_mode(&self, t: usize, snap_floats: u32, ms_conv_f1: Option<f32>) -> Vec<Vec<u8>> {
+        let mode = match ms_conv_f1 {
+            Some(f1) => PrefillBatchMode::MultiSeq { snap_floats, ms_conv_f1: f1 },
+            None => PrefillBatchMode::Standard { snap_floats },
+        };
+        self.build_pushes_ex(t, mode)
+    }
+
+    fn build_pushes_segmented(&self, t: usize, n_segs: u32, meta_u32_off: u32) -> Vec<Vec<u8>> {
+        self.build_pushes_ex(
+            t,
+            PrefillBatchMode::Segmented { meta_u32_off, n_segs, max_seg_len: t as u32 },
+        )
+    }
+
+    fn build_pushes_ex(&self, t: usize, mode: PrefillBatchMode) -> Vec<Vec<u8>> {
         let t_u32 = t as u32;
+        let snap_floats = match mode {
+            PrefillBatchMode::Standard { snap_floats } | PrefillBatchMode::MultiSeq { snap_floats, .. } => snap_floats,
+            PrefillBatchMode::Segmented { .. } => 0,
+        };
         let kv_snap_hi = (snap_floats / 64) << 16;
-        let multi_seq = ms_conv_f1.is_some();
         self.ops
             .iter()
             .map(|op| match op {
@@ -273,29 +307,46 @@ impl PrefillPlan {
                 ),
                 PrefillOp::KvPrep { pc_base, seq_kv_pages, .. } => {
                     let mut pc = *pc_base;
-                    if multi_seq {
-                        pc.has_dyn |= 2;
-                        pc.n_kv |= *seq_kv_pages << 8;
+                    match mode {
+                        PrefillBatchMode::MultiSeq { .. } => {
+                            pc.has_dyn |= 2;
+                            pc.n_kv |= *seq_kv_pages << 8;
+                        }
+                        PrefillBatchMode::Segmented { n_segs, .. } if n_segs > 1 => {
+                            pc.has_dyn |= 4;
+                        }
+                        PrefillBatchMode::Standard { .. } | PrefillBatchMode::Segmented { .. } => {}
                     }
                     pc.snap_stride = t_u32 | kv_snap_hi;
                     bytemuck::bytes_of(&pc).to_vec()
                 }
-                PrefillOp::ShortConv { e, st_off, flags, sc, .. } => {
-                    if let Some(f1) = ms_conv_f1 {
-                        ink_op_push(OP_SHORT_CONV, *e, *st_off, 0, *flags | 16, t_u32, *sc, f1)
-                    } else {
+                PrefillOp::ShortConv { e, st_off, flags, sc, .. } => match mode {
+                    PrefillBatchMode::MultiSeq { ms_conv_f1, .. } => {
+                        ink_op_push(OP_SHORT_CONV, *e, *st_off, 0, *flags | 16, t_u32, *sc, ms_conv_f1)
+                    }
+                    PrefillBatchMode::Segmented { meta_u32_off, .. } => {
+                        ink_op_push(OP_SHORT_CONV, *e, *st_off, meta_u32_off, *flags | 32, t_u32, *sc, 0.0)
+                    }
+                    PrefillBatchMode::Standard { .. } => {
                         let a2 = if (*flags & 8) != 0 { snap_floats } else { 0 };
                         ink_op_push(OP_SHORT_CONV, *e, *st_off, a2, *flags, t_u32, *sc, 0.0)
                     }
-                }
+                },
                 PrefillOp::MoeGroup { .. } => ink_op_push(OP_MOE_GROUP, t_u32 * 8, self.moe_tile_m, 0, 0, 0, 0.0, 0.0),
                 PrefillOp::AttnPrefill { pc_base, seq_kv_pages, .. } => {
                     let mut pc = *pc_base;
-                    if multi_seq {
-                        pc.use_frame = 3;
-                        pc.pos = *seq_kv_pages;
-                    } else {
-                        pc.pos = t_u32;
+                    match mode {
+                        PrefillBatchMode::MultiSeq { .. } => {
+                            pc.use_frame = 3;
+                            pc.pos = *seq_kv_pages;
+                        }
+                        PrefillBatchMode::Segmented { n_segs, .. } if n_segs > 1 => {
+                            pc.use_frame = 4;
+                            pc.pos = t_u32;
+                        }
+                        PrefillBatchMode::Standard { .. } | PrefillBatchMode::Segmented { .. } => {
+                            pc.pos = t_u32;
+                        }
                     }
                     bytemuck::bytes_of(&pc).to_vec()
                 }
@@ -305,14 +356,38 @@ impl PrefillPlan {
     }
 
     fn build_items<'a>(&'a self, pushes: &'a [Vec<u8>], t: usize) -> Vec<Item<'a>> {
-        self.build_items_mode(pushes, t, false)
+        self.build_items_ex(pushes, t, PrefillBatchMode::Standard { snap_floats: 0 })
     }
 
     fn build_items_mode<'a>(&'a self, pushes: &'a [Vec<u8>], t: usize, multi_seq: bool) -> Vec<Item<'a>> {
+        let mode = if multi_seq {
+            PrefillBatchMode::MultiSeq { snap_floats: 0, ms_conv_f1: 0.0 }
+        } else {
+            PrefillBatchMode::Standard { snap_floats: 0 }
+        };
+        self.build_items_ex(pushes, t, mode)
+    }
+
+    fn build_items_segmented<'a>(
+        &'a self,
+        pushes: &'a [Vec<u8>],
+        t: usize,
+        n_segs: u32,
+        max_seg_len: u32,
+    ) -> Vec<Item<'a>> {
+        self.build_items_ex(
+            pushes,
+            t,
+            PrefillBatchMode::Segmented { meta_u32_off: 0, n_segs, max_seg_len },
+        )
+    }
+
+    fn build_items_ex<'a>(&'a self, pushes: &'a [Vec<u8>], t: usize, mode: PrefillBatchMode) -> Vec<Item<'a>> {
         let t_u32 = t as u32;
         let gy_64 = t_u32.div_ceil(64);
         let gy_32 = t_u32.div_ceil(32);
         let mt = Self::max_tiles(t, self.moe_tile_m);
+        let ro_conv = !matches!(mode, PrefillBatchMode::Standard { .. });
         let mut items = Vec::with_capacity(self.ops.len());
         for (op, push) in self.ops.iter().zip(pushes) {
             let item = match op {
@@ -329,25 +404,30 @@ impl PrefillPlan {
                     Item::Dispatch2(&self.pipes[*pi], push, e.div_ceil(64), gy_64, *bar)
                 }
                 PrefillOp::KvPrep { pi, gx, bar, .. } => Item::Dispatch2(&self.pipes[*pi], push, *gx, 1, *bar),
-                PrefillOp::ShortConv { pi, e, flags, bar, .. } => {
-                    if multi_seq && (*flags & 8) != 0 {
+                PrefillOp::ShortConv { pi, pi_seg, e, flags, bar, .. } => {
+                    if ro_conv && (*flags & 8) != 0 {
                         continue;
                     }
-                    let gy = if multi_seq || (*flags & 8) != 0 { 1 } else { gy_32 };
-                    Item::Dispatch2(&self.pipes[*pi], push, e.div_ceil(256), gy, *bar)
+                    let gy = if ro_conv || (*flags & 8) != 0 { 1 } else { gy_32 };
+                    let p_use = if matches!(mode, PrefillBatchMode::Segmented { .. }) { *pi_seg } else { *pi };
+                    Item::Dispatch2(&self.pipes[p_use], push, e.div_ceil(256), gy, *bar)
                 }
                 PrefillOp::MoeGroup { pi, bar } => Item::Dispatch2(&self.pipes[*pi], push, 1, 1, *bar),
                 PrefillOp::MoeGemm { pi, gx, bar, .. } => Item::Dispatch2(&self.pipes[*pi], push, *gx, mt, *bar),
                 PrefillOp::MiscDense { pi, gx, mul8, bar, .. } => {
                     Item::Dispatch2(&self.pipes[*pi], push, *gx, if *mul8 { t_u32 * 8 } else { t_u32 }, *bar)
                 }
-                PrefillOp::AttnPrefill { pi, pi_ragged, gx, bar, .. } => {
-                    if multi_seq {
+                PrefillOp::AttnPrefill { pi, pi_ragged, gx, bar, .. } => match mode {
+                    PrefillBatchMode::MultiSeq { .. } => {
                         Item::Dispatch2(&self.pipes[*pi_ragged], push, *gx, t_u32, *bar)
-                    } else {
+                    }
+                    PrefillBatchMode::Segmented { n_segs, max_seg_len, .. } if n_segs > 1 => {
+                        Item::Dispatch3(&self.pipes[*pi], push, *gx, max_seg_len.div_ceil(self.attn_br), n_segs, *bar)
+                    }
+                    PrefillBatchMode::Standard { .. } | PrefillBatchMode::Segmented { .. } => {
                         Item::Dispatch2(&self.pipes[*pi], push, *gx, t_u32.div_ceil(self.attn_br), *bar)
                     }
-                }
+                },
                 PrefillOp::FillZero { bi, words_per_tok, bar } => {
                     Item::Fill(&self.bufs[*bi], 0, (t_u32 as u64) * (*words_per_tok as u64) * 4, 0, *bar)
                 }
@@ -1738,7 +1818,11 @@ impl InklingGpu {
     /// Restore the longest cached strict prefix of `ids` (target + draft state),
     /// or reset to a cold start. Returns the number of prefix tokens restored.
     /// Falls back to a cold start (never a half-restored state) if a restore fails.
-    pub fn restore_prefix_or_reset(&self, gpu: &Gpu, mut draft: Option<&mut DsparkGpu>, ids: &[u32]) -> Result<usize> {
+    pub fn restore_prefix_or_reset(&self, gpu: &Gpu, draft: Option<&mut DsparkGpu>, ids: &[u32]) -> Result<usize> {
+        self.restore_prefix_or_reset_ex(gpu, draft, ids, false)
+    }
+
+    pub fn restore_prefix_or_reset_ex(&self, gpu: &Gpu, mut draft: Option<&mut DsparkGpu>, ids: &[u32], allow_exact: bool) -> Result<usize> {
         if !prefix_cache_enabled() || self.n_seq_slots != 1 {
             self.reset_state(gpu)?;
             if let Some(ds) = draft {
@@ -1747,7 +1831,7 @@ impl InklingGpu {
             self.last_prefix_len.set(0);
             return Ok(0);
         }
-        let best = self.prefix_cache.borrow_mut().find_best(ids);
+        let best = self.prefix_cache.borrow_mut().find_best_ex(ids, allow_exact, draft.is_some());
         if let Some(idx) = best {
             let p = {
                 let cache = self.prefix_cache.borrow();
@@ -1795,48 +1879,38 @@ impl InklingGpu {
             self.ctx
         );
         let mut ds = draft;
-        let restored = self.restore_prefix_or_reset(gpu, ds.as_deref_mut(), prefix)?;
+        let restored = self.restore_prefix_or_reset_ex(gpu, ds.as_deref_mut(), prefix, true)?;
         if restored == prefix.len() {
             return Ok(restored);
         }
         let suffix = &prefix[restored..];
         let pos0 = restored as u32;
         let p_len = prefix.len();
-        let cache_max_bytes = if prefix_cache_enabled() {
+        let cache_max_bytes = if prefix_cache_enabled() && self.n_seq_slots == 1 {
             self.prefix_cache.borrow().max_bytes
         } else {
             0
         };
-        let mut pending_snap: Option<InklingPrefixEntry> = None;
         if let Some(d) = ds.as_deref_mut() {
             let mut inj = 0.0f64;
-            self.prefill_with_hook(gpu, suffix, pos0, true, Some(|taps: &Buf, cpos: u32, n: usize| {
+            self.prefill_with_hook(gpu, suffix, pos0, false, Some(|taps: &Buf, cpos: u32, n: usize| {
                 inj += d.inject_from_taps(gpu, taps, cpos, n)?;
-                let boundary = cpos as usize + n;
-                if boundary < p_len
-                    && cache_max_bytes > 0
-                    && self.estimate_prefix_bytes(boundary, true) <= cache_max_bytes
-                {
-                    pending_snap = Some(self.snapshot_prefix(gpu, Some(&*d), &prefix[..boundary])?);
-                }
                 Ok(())
             }))?;
+            if cache_max_bytes > 0 && self.estimate_prefix_bytes(p_len, true) <= cache_max_bytes {
+                if let Ok(snap) = self.snapshot_prefix(gpu, Some(&*d), prefix) {
+                    self.prefix_cache.borrow_mut().insert(snap);
+                }
+            }
         } else {
-            self.prefill_with_hook(gpu, suffix, pos0, true, Some(|_taps: &Buf, cpos: u32, n: usize| {
-                let boundary = cpos as usize + n;
-                if boundary < p_len
-                    && cache_max_bytes > 0
-                    && self.estimate_prefix_bytes(boundary, false) <= cache_max_bytes
-                {
-                    pending_snap = Some(self.snapshot_prefix(gpu, None, &prefix[..boundary])?);
+            self.prefill(gpu, suffix, pos0, false)?;
+            if cache_max_bytes > 0 && self.estimate_prefix_bytes(p_len, false) <= cache_max_bytes {
+                if let Ok(snap) = self.snapshot_prefix(gpu, None, prefix) {
+                    self.prefix_cache.borrow_mut().insert(snap);
                 }
-                Ok(())
-            }))?;
+            }
         }
-        if let Some(snap) = pending_snap {
-            self.prefix_cache.borrow_mut().insert(snap);
-        }
-        Ok(prefix.len())
+        Ok(restored)
     }
 
     /// Raw un-normed embedding lookup from resident pinned `token_embd.weight` (shared with DSpark).
@@ -2385,9 +2459,10 @@ impl InklingGpu {
 
             add_dense(&pl.wo, &mut pipes, &mut ops, 0, i_q8_attn, i_sa_attn, i_wo_out, 0, 0, true)?;
             let p_ac = push_pipe(&mut pipes, pipe_ink_op_m(gpu, OP_SHORT_CONV, 0, &bufs[i_wo_out], &self.keep[pl.i_attn_post_conv], dummy, &self.keep[self.i_conv_state], &bufs[i_cur], &bufs[i_ffn_inp])?);
+            let p_ac_seg = push_pipe(&mut pipes, pipe_ink_op_m_ex(gpu, OP_SHORT_CONV, 0, 1, &bufs[i_wo_out], &self.keep[pl.i_attn_post_conv], dummy, &self.keep[self.i_conv_state], &bufs[i_cur], &bufs[i_ffn_inp])?);
             let ac_flags = if starts_block { 0u32 } else { 2u32 };
-            ops.push(PrefillOp::ShortConv { pi: p_ac, e: e as u32, st_off: attn_st_off, flags: ac_flags, sc: sc_stat, bar: true });
-            ops.push(PrefillOp::ShortConv { pi: p_ac, e: e as u32, st_off: attn_st_off, flags: ac_flags | 8, sc: sc_stat, bar: true });
+            ops.push(PrefillOp::ShortConv { pi: p_ac, pi_seg: p_ac_seg, e: e as u32, st_off: attn_st_off, flags: ac_flags, sc: sc_stat, bar: true });
+            ops.push(PrefillOp::ShortConv { pi: p_ac, pi_seg: p_ac_seg, e: e as u32, st_off: attn_st_off, flags: ac_flags | 8, sc: sc_stat, bar: true });
 
             if !has_loop {
                 let p_fmnq = push_pipe(&mut pipes, pipe_ink_op_spec(gpu, OP_DEPTH_MIX_NORM_Q, &bufs[i_blocks], &bufs[i_ffn_inp], &self.keep[pl.i_ffn_res_q_norm], &bufs[i_q8_0], &bufs[i_sa_0], &bufs[i_x0])?);
@@ -2532,8 +2607,9 @@ impl InklingGpu {
 
             let fc_base_flags = if use_atomic_dn { 2u32 } else { 2 | 4 };
             let p_fc = push_pipe(&mut pipes, pipe_ink_op_m(gpu, OP_SHORT_CONV, 0, &bufs[i_dn_out], &self.keep[pl.i_ffn_post_conv], dummy, &self.keep[self.i_conv_state], &bufs[i_ffn_inp], &bufs[i_cur])?);
-            ops.push(PrefillOp::ShortConv { pi: p_fc, e: e as u32, st_off: ffn_st_off, flags: fc_base_flags, sc: sc_stat, bar: true });
-            ops.push(PrefillOp::ShortConv { pi: p_fc, e: e as u32, st_off: ffn_st_off, flags: fc_base_flags | 8, sc: sc_stat, bar: true });
+            let p_fc_seg = push_pipe(&mut pipes, pipe_ink_op_m_ex(gpu, OP_SHORT_CONV, 0, 1, &bufs[i_dn_out], &self.keep[pl.i_ffn_post_conv], dummy, &self.keep[self.i_conv_state], &bufs[i_ffn_inp], &bufs[i_cur])?);
+            ops.push(PrefillOp::ShortConv { pi: p_fc, pi_seg: p_fc_seg, e: e as u32, st_off: ffn_st_off, flags: fc_base_flags, sc: sc_stat, bar: true });
+            ops.push(PrefillOp::ShortConv { pi: p_fc, pi_seg: p_fc_seg, e: e as u32, st_off: ffn_st_off, flags: fc_base_flags | 8, sc: sc_stat, bar: true });
         }
 
         // Capture final DSpark target tap (visit 48)
@@ -3258,32 +3334,195 @@ impl InklingGpu {
         Ok(out)
     }
 
-    /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_tokens=0)`.
+    /// Single-pass evaluation returning `(softcapped_final_logits[..vocab_unpadded], cached_prefix_tokens)`.
     pub fn eval_logits(&self, gpu: &Gpu, g: &Gguf, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             bail!("empty prompt");
         }
-        self.reset_state(gpu)?;
+        anyhow::ensure!(
+            ids.len() <= self.ctx as usize,
+            "prompt length {} exceeds ctx {}",
+            ids.len(),
+            self.ctx
+        );
+        let hit = self.restore_prefix_or_reset_ex(gpu, None, ids, false)?;
+        let suffix = &ids[hit..];
         let mut last_slot = 0usize;
-        if ids.len() >= 16 {
-            let _ = self.prefill(gpu, ids, 0, true)?;
+        if hit > 0 || suffix.len() >= 16 {
+            let _ = self.prefill(gpu, suffix, hit as u32, true)?;
         } else {
-            let mut pos = 0usize;
+            let mut pos = hit;
             if self.batch_m > 1 {
-                while pos + self.batch_m <= ids.len() {
-                    let _ = self.step_batch(gpu, &ids[pos..pos + self.batch_m], pos as u32)?;
+                while pos - hit + self.batch_m <= suffix.len() {
+                    let s_off = pos - hit;
+                    let _ = self.step_batch(gpu, &suffix[s_off..s_off + self.batch_m], pos as u32)?;
                     self.commit_conv(gpu, self.batch_m)?;
                     last_slot = self.batch_m - 1;
                     pos += self.batch_m;
                 }
             }
-            while pos < ids.len() {
-                let _ = self.step(gpu, g, ids[pos], pos as u32)?;
+            while pos - hit < suffix.len() {
+                let _ = self.step(gpu, g, suffix[pos - hit], pos as u32)?;
                 last_slot = 0;
                 pos += 1;
             }
         }
-        Ok((self.read_softcapped_logits_slot(gpu, last_slot)?, 0))
+        Ok((self.read_softcapped_logits_slot(gpu, last_slot)?, hit))
+    }
+
+    /// Evaluate all `suffixes` sharing `prefix` in packed read-only segmented GPU prefill sub-batches.
+    /// Leaves prefix `conv_state` and SWA/full KV prefix slots `[0..prefix.len())` intact across sub-batches.
+    pub fn eval_logits_batch(&self, gpu: &Gpu, g: &Gguf, prefix: &[u32], suffixes: &[&[u32]]) -> Result<(Vec<Vec<f32>>, usize)> {
+        if suffixes.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if suffixes.iter().any(|s| s.is_empty()) {
+            bail!("empty suffix in eval_logits_batch");
+        }
+        let pos0 = prefix.len();
+        if pos0 >= self.ctx as usize || suffixes.iter().any(|s| pos0 + s.len() > self.ctx as usize) {
+            bail!("prompt exceeds ctx {}", self.ctx);
+        }
+        let swa_free = (self.swa_ring as usize).saturating_sub(self.cfg.n_swa as usize);
+        if prefix.is_empty() || self.n_seq_slots != 1 || swa_free == 0 {
+            let mut out = Vec::with_capacity(suffixes.len());
+            let mut total_hit = 0usize;
+            for suf in suffixes {
+                let mut ids = Vec::with_capacity(prefix.len() + suf.len());
+                ids.extend_from_slice(prefix);
+                ids.extend_from_slice(suf);
+                let (logits, h) = self.eval_logits(gpu, g, &ids)?;
+                total_hit += h;
+                out.push(logits);
+            }
+            return Ok((out, total_hit));
+        }
+
+        let p = self.ensure_prefill_plan(gpu)?;
+        let e = self.cfg.n_embd;
+        // Keep `1 + sub_n <= 2048` (below `i_frame[2048..4096]` `local_t` region) and SWA suffix span disjoint from prefix window.
+        let eff_cap = p.t_cap.min(2047).min(swa_free).min((self.ctx as usize).saturating_sub(pos0));
+        let mut results: Vec<Option<Vec<f32>>> = vec![None; suffixes.len()];
+        let mut cur_sub: Vec<usize> = Vec::new();
+        let mut cur_toks = 0usize;
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut seq_indices: Vec<usize> = Vec::new();
+        for (i, suf) in suffixes.iter().enumerate() {
+            if eff_cap == 0 || suf.len() > eff_cap {
+                seq_indices.push(i);
+                continue;
+            }
+            if !cur_sub.is_empty() && (cur_toks + suf.len() > eff_cap || cur_sub.len() >= 256) {
+                batches.push(std::mem::take(&mut cur_sub));
+                cur_toks = 0;
+            }
+            cur_toks += suf.len();
+            cur_sub.push(i);
+        }
+        if !cur_sub.is_empty() {
+            batches.push(cur_sub);
+        }
+
+        let multi_batches: Vec<Vec<usize>> = batches
+            .into_iter()
+            .filter_map(|b| {
+                if b.len() == 1 {
+                    seq_indices.push(b[0]);
+                    None
+                } else {
+                    Some(b)
+                }
+            })
+            .collect();
+
+        let mut total_cached = 0usize;
+        if !multi_batches.is_empty() {
+            let hit = self.restore_prefix_or_reset_ex(gpu, None, prefix, true)?;
+            if hit < pos0 {
+                self.prefill(gpu, &prefix[hit..], hit as u32, false)?;
+                let cache_max_bytes = if prefix_cache_enabled() {
+                    self.prefix_cache.borrow().max_bytes
+                } else {
+                    0
+                };
+                if cache_max_bytes > 0 && self.estimate_prefix_bytes(pos0, false) <= cache_max_bytes {
+                    if let Ok(snap) = self.snapshot_prefix(gpu, None, prefix) {
+                        self.prefix_cache.borrow_mut().insert(snap);
+                    }
+                }
+            }
+
+            let conv_floats = self.conv_state_bytes / 4;
+            let meta_u32_off = (self.conv_meta_slot as usize * conv_floats) as u32;
+            let meta_byte_off = (meta_u32_off as usize * 4) as u64;
+            let mut emb = Vec::new();
+
+            for batch in multi_batches {
+                let sub_n: usize = batch.iter().map(|&qi| suffixes[qi].len()).sum();
+                emb.resize(sub_n * e, 0.0);
+                let mut frame = vec![0u32; 4097 + batch.len() * 2];
+                frame[0] = pos0 as u32;
+                let n_segs = batch.len() as u32;
+                frame[4096] = n_segs;
+
+                let mut cur_off = 0usize;
+                let mut max_seg_len = 0u32;
+                let mut seg_last_tok = Vec::with_capacity(batch.len());
+                for (si, &qi) in batch.iter().enumerate() {
+                    let suf = suffixes[qi];
+                    for (ti, &tok) in suf.iter().enumerate() {
+                        let g_tok = cur_off + ti;
+                        self.embed_token_f32(tok, &mut emb[g_tok * e..(g_tok + 1) * e]);
+                        frame[1 + g_tok] = self.cfg.tau(pos0 + ti).to_bits();
+                        frame[2048 + g_tok] = ti as u32;
+                    }
+                    frame[4097 + si * 2] = cur_off as u32;
+                    frame[4097 + si * 2 + 1] = suf.len() as u32;
+                    max_seg_len = max_seg_len.max(suf.len() as u32);
+                    seg_last_tok.push((qi, cur_off + suf.len() - 1));
+                    cur_off += suf.len();
+                }
+
+                gpu.write_buf(&p.bufs[p.i_cur], bytemuck::cast_slice(&emb))?;
+                gpu.write_buf(&p.bufs[p.i_frame], bytemuck::cast_slice(&frame))?;
+                gpu.write_buf_at(&self.keep[self.i_conv_state], meta_byte_off, bytemuck::cast_slice(&frame[2048..2048 + sub_n]))?;
+
+                let pushes = p.build_pushes_segmented(sub_n, n_segs, meta_u32_off);
+                let items = p.build_items_segmented(&pushes, sub_n, n_segs, max_seg_len);
+                let n_splits = if sub_n > 1024 { 8 } else if sub_n > 512 { 4 } else { 2 };
+                let step_sz = items.len().div_ceil(n_splits);
+                for chunk_items in items.chunks(step_sz) {
+                    let _ = gpu.run_items(chunk_items, 1)?;
+                }
+
+                for (qi, last_tok) in seg_last_tok {
+                    let cur_off = (last_tok * e * 4) as u64;
+                    let blk_off = (last_tok * 6 * e * 4) as u64;
+                    let _ = gpu.run_items(
+                        &[
+                            Item::Copy(&p.bufs[p.i_cur], cur_off, &self.keep[self.i_cur], 0, (e * 4) as u64),
+                            Item::Copy(&p.bufs[p.i_blocks], blk_off, &self.keep[self.i_blocks], 0, (6 * e * 4) as u64),
+                        ],
+                        1,
+                    )?;
+                    let _ = gpu.submit_recorded(&self.cmd_out_head_m1)?;
+                    results[qi] = Some(self.read_softcapped_logits_slot(gpu, 0)?);
+                    total_cached += pos0;
+                }
+            }
+        }
+
+        for qi in seq_indices {
+            let suf = suffixes[qi];
+            let mut ids = Vec::with_capacity(prefix.len() + suf.len());
+            ids.extend_from_slice(prefix);
+            ids.extend_from_slice(suf);
+            let (logits, h) = self.eval_logits(gpu, g, &ids)?;
+            total_cached += h;
+            results[qi] = Some(logits);
+        }
+
+        Ok((results.into_iter().map(|r| r.unwrap()).collect(), total_cached))
     }
 
     /// Streaming generation (chunked GEMM prefill + decode) matching `GpuDecode`'s sink interface for `crates/serve`.
