@@ -123,7 +123,7 @@ fn main() -> Result<()> {
             "none"
         },
         t_load.elapsed().as_secs_f64(),
-        gpu.device_name(),
+        gpu.info().lines().next().unwrap_or("GPU"),
     );
 
     if check_cpu {
