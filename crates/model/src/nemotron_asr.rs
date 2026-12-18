@@ -190,6 +190,76 @@ impl NemotronAsrTokenizer {
         let s = String::from_utf8_lossy(&bytes);
         s.trim_start().to_string()
     }
+
+    /// Decode `(token_id, encoder_frame)` pairs into `(text, word_timestamps)` using 80 ms/frame.
+    pub fn decode_with_word_timestamps(
+        &self,
+        tokens_and_frames: &[(u32, usize)],
+        frame_sec: f64,
+        max_sec: f64,
+    ) -> (String, Vec<crate::cohere_asr::WordTimestamp>) {
+        let mut all_bytes = Vec::with_capacity(tokens_and_frames.len() * 4);
+        let mut words: Vec<crate::cohere_asr::WordTimestamp> = Vec::new();
+        let mut cur_bytes: Vec<u8> = Vec::new();
+        let mut cur_start: Option<f64> = None;
+        let mut cur_end: f64 = 0.0;
+
+        let flush = |words: &mut Vec<crate::cohere_asr::WordTimestamp>,
+                     cur_bytes: &mut Vec<u8>,
+                     cur_start: &mut Option<f64>,
+                     cur_end: f64,
+                     max_sec: f64| {
+            if !cur_bytes.is_empty() {
+                let w = String::from_utf8_lossy(cur_bytes).trim().to_string();
+                if !w.is_empty() {
+                    let s = cur_start.unwrap_or(0.0).min(max_sec);
+                    let e = (cur_end.max(s + frame_sec)).min(max_sec);
+                    words.push(crate::cohere_asr::WordTimestamp {
+                        word: w,
+                        start: (s * 100.0).round() / 100.0,
+                        end: (e * 100.0).round() / 100.0,
+                    });
+                }
+                cur_bytes.clear();
+            }
+            *cur_start = None;
+        };
+
+        for &(id, frame) in tokens_and_frames {
+            if self.special_ids.contains(&id) {
+                continue;
+            }
+            let Some(piece) = self.id_to_piece.get(id as usize) else {
+                continue;
+            };
+            let t_sec = frame as f64 * frame_sec;
+            if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
+                if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
+                    all_bytes.push(b);
+                    if cur_start.is_none() { cur_start = Some(t_sec); }
+                    cur_bytes.push(b);
+                    cur_end = t_sec + frame_sec;
+                    continue;
+                }
+            }
+            for ch in piece.chars() {
+                if ch == '▁' {
+                    all_bytes.push(b' ');
+                    flush(&mut words, &mut cur_bytes, &mut cur_start, cur_end, max_sec);
+                } else {
+                    let mut buf = [0u8; 4];
+                    let enc = ch.encode_utf8(&mut buf).as_bytes();
+                    all_bytes.extend_from_slice(enc);
+                    if cur_start.is_none() { cur_start = Some(t_sec); }
+                    cur_bytes.extend_from_slice(enc);
+                    cur_end = t_sec + frame_sec;
+                }
+            }
+        }
+        flush(&mut words, &mut cur_bytes, &mut cur_start, cur_end, max_sec);
+        let s = String::from_utf8_lossy(&all_bytes);
+        (s.trim_start().to_string(), words)
+    }
 }
 
 /// Exact 2-layer PyTorch LSTM + linear projector for RNN-T prediction network (runs only on non-blank tokens!).

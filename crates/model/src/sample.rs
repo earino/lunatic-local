@@ -435,6 +435,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn exact_speculative_rejection_sampling_matches_target_distribution() {
         let raw = [2.4f32, 1.9, 1.3, 0.8, 0.1, -0.7, -2.0, -4.0];
         let f16_row: Vec<u16> = raw.iter().map(|&x| half::f16::from_f32(x).to_bits()).collect();

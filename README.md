@@ -545,27 +545,107 @@ On a `36.3 GiB` `DEVICE_LOCAL` UMA heap, `lunatic-local` holds up to **53 simult
 
 ### Speech to text on AMD RDNA 3.5 (Vulkan)
 
-`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full and NVIDIA Nemotron 3.5 ASR Streaming 0.6B on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. This is file transcription, not a live microphone or HTTP streaming API.
+`lunatic-local transcribe` runs Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B and OpenAI Whisper Large v3 / Turbo on Linux with RADV, Wave32 and 16×16×16 FP16 cooperative matrices with FP32 accumulation. Tested on Radeon 890M (`gfx1150`); Strix Halo (`gfx1151`) uses the same path but was not benchmarked. Use `serve <model_dir>` for persistent `POST /v1/audio/transcriptions` requests.
 
 **ASR weight cache:** On first load, the CLI and benchmark tools write `.lunatic-<model>-<quantization>.asrc` inside the checkpoint directory. Subsequent launches memory-map the packed matrices and skip requantization. The first load includes the cost of writing the cache. Each quantization uses a separate file; keep the original safetensors. Changes to checkpoint shard metadata, the index, configuration, or packing layout invalidate cached data. Checksums detect damaged matrices. Read-only directories still work without writing a cache. Set `LUNATIC_ASR_CACHE=0` to bypass both reads and writes, or remove `.asrc` files to reclaim disk space. No audio or transcripts are stored in these files.
 
 ```bash
-cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr
+cargo build --release --bin lunatic-local --bin perf_cohere_asr --bin perf_nemotron_asr --bin perf_whisper
 # Download a checkpoint with the Hugging Face CLI. Keep each model in its own directory.
 hf download CohereLabs/cohere-transcribe-2.0-nano config.json tokenizer.json model.safetensors \
   --local-dir models/cohere-transcribe-2.0-nano
 ./target/release/lunatic-local transcribe models/cohere-transcribe-2.0-nano audio.wav --lang en --quant q8_0
+
+# For the full model, replace whisper-large-v3-turbo with whisper-large-v3.
+hf download openai/whisper-large-v3-turbo config.json tokenizer.json model.safetensors \
+  --local-dir models/whisper-large-v3-turbo
+./target/release/lunatic-local transcribe models/whisper-large-v3-turbo audio.wav --lang en --quant q4_1
 ```
 
 Other checkpoint IDs: `CohereLabs/cohere-transcribe-2.0` and `nvidia/nemotron-3.5-asr-streaming-0.6b`. Include `processor_config.json` for Nemotron language prompts. Weights are quantized at load time, not converted to GGUF. Run `lunatic-local transcribe --help` for options.
 
-Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr` or `perf_nemotron_asr` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
+Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wav` from Cohere's test set, `--lang en --quant q4_1 --warmup 1 --runs 5` with `perf_cohere_asr`, `perf_nemotron_asr` or `perf_whisper` (`--model <dir> --wav <file>`). Times include Mel extraction, encoder and decoder, excluding model loading. Cohere uses Wave32 WMMA bidirectional attention with FP16 probabilities and FP32 accumulation. Rounding can change greedy output, including punctuation.
 
 | Checkpoint | Time | Real-time factor (audio duration / time) |
 |---|---:|---:|
 | Cohere Transcribe 2.0 Nano | 206.85 ms | 124.1× |
 | Cohere Transcribe 2.0 Full | 460.09 ms | 55.8× |
 | Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
+| Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
+| Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
+
+### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
+
+Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
+
+On a Radeon 890M (RADV), a 131-token prompt gave the following **single-run** times excluding model loading. Serial means replaying the same IDs through `Qwen35Gpu::step` one at a time, not the old HTTP server. Cosine compares the final vocabulary logits. These are not Strix Halo measurements.
+
+| GGUF | Serial | Batched | Cosine |
+|---|---:|---:|---:|
+| Qwen3.5-4B Q4_K_M | 4.58 s | 0.29 s | 0.99992 |
+| Qwen3.5-9B IQ4_XS | 7.80 s | 0.95 s | 0.99993 |
+| Qwen3.6-35B-A3B UD-IQ4_XS | 4.57 s | 0.45 s | 0.99604 |
+| Qwen3.8-27B UD-IQ4_XS | 23.89 s | 2.18 s | 0.99998 |
+
+For greedy text generation, prefer a GGUF with an embedded MTP block (`--n-draft 1`); use `--no-draft` to compare. A matching external DFlash GGUF is **opt-in** for dense Wave32 Qwen3.x targets with Q5_K or Q6_K output heads:
+
+```bash
+./target/release/lunatic-local serve models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf \
+  --ctx 2048 --draft models/dflash35/qwen35-4b-dflash-Q4_0.gguf --n-draft 7
+```
+
+This path supports 128-wide draft heads, context up to 65,536 and blocks up to 16. Partial hits replay the accepted recurrent updates from saved projections, not the entire transformer. Set `LUNATIC_SPEC_PROFILE=1` for per-round proposal counts and draft/verify timings on stderr (DFlash verification includes commit, with recurrent replay also reported separately; MTP verification excludes KV catch-up). It verifies linear proposals against the target, stops scoring after the first mismatch, and switches to serial decode on low acceptance. With `--draft` and no explicit `--n-draft`, targets with hidden width ≥4096 try up to 15 proposals per block; smaller targets try up to seven. The draft model's own block size still applies. Draft reuse requires a matching target checkpoint **and** matching injected draft KV for the entire prefix. The default is linear greedy verification. DFlash can speed up predictable continuations but slow down prose. Batched and serial floating-point reductions differ, so near-tied greedy choices can change. For reproducible comparisons, set `QWEN35_TEST_MODEL` to an absolute GGUF path with a built `.qsc` and run `cargo test --release -p model --test qwen35_wmma prefill -- --ignored --nocapture`.
+
+#### Experimental Wave32 controls
+
+Set these environment variables before loading the model. None is needed for the default path.
+
+- `LUNATIC_SPEC_SAMPLE=1` enables positive-temperature Qwen3.x DFlash verification with `--draft`. Each proposal is deterministic. Draw once from the **target** distribution at each reachable row, accept a match, and emit the draw on rejection. The draft shortlist never truncates the target distribution. Uses the ordinary sampler (including its 64-candidate cap), with the same RNG stream through serial fallback. Mixed-precision logits can still produce different text from serial generation.
+- `LUNATIC_WEAVER=1` enables a **lazy** greedy fork: rank a runner-up using draft probabilities and verify its remaining continuation only if the target selects it. This saves a new proposal on a hit, not a verifier pass. It is not Metal's parallel tree kernel.
+- `LUNATIC_SPEC_AUTO=1` compares plain, embedded MTP (greedy only) and explicitly loaded DFlash at request boundaries. With `--draft` this can additionally load embedded MTP, increasing memory use. It tries each available mode, then uses smoothed decode time per token, occasionally probing alternatives. It excludes prefill and sink time, ignores short completions and tracks sampled requests separately. Use `LUNATIC_SPEC_PROFILE=1` to see the actual mode. Changing modes can reduce prefix reuse.
+- `LUNATIC_QSA_INT8=1` selects INT8 QK WMMA for dense and gathered prefill on supported RDNA 3/3.5 devices with Q8 KV. Queries use 32-channel scales; packed keys feed INT32 dot products, while softmax and PV accumulation stay FP32. This does **not** shrink the Q8 cache or change decode attention. It is experimental: 8,184-token retrieval on the 890M took 11.53 s vs 11.05 s with the default floating-point QK (two-run means).
+
+Qwen3.x Wave32 reuses recorded graphs for prefill, verification and recurrent replay. Bounded groups of up to four submissions share a host wait; this is single-request execution, not continuous batching. DFlash appends accepted KV injection to the next draft submission.
+
+```bash
+LUNATIC_SPEC_SAMPLE=1 python scripts/rdna_bench.py models/Qwen3.5-4B/Q*.gguf \
+  --draft models/dflash35/*.gguf --ctx 4096 --depths 128 --tokens 32 \
+  --temperature 0.75 --seed 42 --task prose --runs 1
+```
+
+On a Radeon 890M (same 4B Q4_K_M, single warm HTTP runs, 32 completion tokens, temperature 0.75), counting went from 23.65 to 47.56 tok/s with sampled DFlash; TCP/UDP prose went from 23.69 to 22.64 tok/s and differed in wording. Remove `--draft` for the plain baseline.
+
+### Wave32 decode and long context
+
+Radeon 890M, RADV, Qwen3.5-4B Q4_K_M, 16,384 context, Q8 KV. Mean of two warm greedy HTTP counting requests per depth (48 completion tokens). Decode rate is `(completion_tokens - 1) / seconds after first content`; it excludes prefill. Each row compares the **same checkpoint and mode** against `e7bab46`. MTP rows use the separate embedded-MTP checkpoint.
+
+| Prompt tokens | Mode | Before (tok/s) | Wave32 split-K (tok/s) |
+|---:|---|---:|---:|
+| 109 | Plain | 28.1 | 28.9 |
+| 2,029 | Plain | 22.6 | 28.1 |
+| 8,173 | Plain | 13.9 | 26.4 |
+| 109 | MTP | 48.5 | 50.4 |
+| 2,029 | MTP | 38.4 | 48.4 |
+
+These are attention-path measurements, not Strix Halo estimates. A separate 4B `--no-draft` retrieval smoke test recovered a six-digit code near the start of 32,760, 65,528 and 131,032 token prompts (63, 174 and 537 seconds to first content). Qwen4-35B-A3B UD-IQ4_XS recovered it at 2,503 and 8,195 tokens with sparse attention. Repeated filler tests check capacity, not general long-document accuracy. External DFlash matched 40-token counting output on 4B, 9B and 27B, but was not consistently faster than plain decode. Compare on your own prompts.
+
+```bash
+bin=target/release/lunatic-local
+model=models/Qwen3.5-4B/Qwen3.5-4B-Q4_K_M.gguf
+"$bin" info "$model" --ctx 16384 --slots 1
+python scripts/rdna_bench.py "$model" --ctx 16384 --depths 128,2048,8192 --tokens 48 --runs 2
+# For the long run, check the larger allocation first.
+"$bin" info "$model" --ctx 131072 --slots 1
+python scripts/rdna_bench.py "$model" --ctx 131072 --depths 32768,65536,131040 --tokens 12 --task retrieve --runs 1
+```
+
+Use `--mode mtp` with an embedded-MTP model or `--draft FILE` for DFlash. `--reuse` adds a follow-up with a shared prefix. JSONL includes reported cached tokens, TTFT, output text and hash, process peak RSS (**not** total GPU memory) and a post-request GPU temperature sample where available.
+
+Wave32 Qwen3.x saves one extra recurrent checkpoint near the end of a multi-chunk prompt, using an existing cache slot. This helps when the last question changes rather than simply appending another turn. On a Radeon 890M, a single 3,068-token retrieval follow-up reused 2,048 tokens. Compared with `c2c4139`, TTFT fell from 3.78 to 1.37 s (plain 4B), 3.99 to 1.36 s (4B-MTP), and 4.00 to 1.37 s (4B with external DFlash). All returned the expected code. These are **cache-hit** measurements, not cold prefill speedups. Reproduce with `--ctx 4096 --depths 3072 --task retrieve --tokens 12 --runs 1 --reuse` and the corresponding mode above.
+
+### Vision on AMD RDNA 3.5 (Vulkan)
+
+Pass `--mmproj /path/to/mmproj-F16.gguf` to `serve` with the matching GGUF model. Check for `"vision":true` in `/v1/models`. The Wave32 path packs the rotated Q/K and V tensors into FP16, pads non-aligned head widths for WMMA and writes unpadded attention output for the projection. Live `/v1/chat/completions` image requests were tested on Radeon 890M with Qwen3.5-4B/9B, Qwen3.6-35B-A3B, Qwen3.8-27B, Qwen4-35B-A3B (72-wide fused QKV) and Inkling-2-Mini (64-wide separate Q/K/V).
 
 ### Flint v1.1 & Qwen4-35B-A3B on AMD RDNA 3.5 (`gfx1150` Live / `gfx1151` Strix Halo)
 
@@ -819,6 +899,7 @@ On a base **10-core Apple M4 (16 GB UMA, `96.4 GB/s`)**:
 - **Cohere Transcribe 2.0 Nano (0.45B):** up to **164.2× real-time** (`hybrid_q4`, 25.68 s EN in 156.4 ms) and **155.7× real-time** in **`q4_1`** using **438 MiB GPU** (10/10 exact vs PyTorch FP32 in `f16`/`q8_0`, 5.96% normalized WER/CER across 10 FLEURS clips in 9 languages in `q4_1`).
 - **Cohere Transcribe 2.0 Full (2.15B):** up to **43.9× real-time** (`hybrid_q4`, 25.68 s EN in 584.8 ms) and **42.0× real-time** in **`q4_1`** using **1.44 GiB GPU** (4.30% normalized WER/CER across 10 FLEURS clips in 9 languages, matching `q8_0`).
 - **NVIDIA Nemotron 3.5 ASR Streaming (0.6B):** up to **116.9× real-time** (`q8_0`, 25.68 s EN in 219.8 ms) and **113.5× real-time** in **`q4_1`** using **519.6 MiB GPU** (auto-detected by `lunatic-local transcribe`, see [Nemotron 3.5 ASR recipe](recipes/nemotron-3.5-asr/nemotron-3.5-asr-apple-silicon.md)). Includes verified Mamba-2 SSM Metal kernel & config foundation for `NVIDIA-Nemotron-3.5-Transcribe-30B-A4B`.
+- **OpenAI Whisper Large v3 & Large v3 Turbo:** native Metal 4 support with `.asrc` weight caching (`~134 ms` load), up to **35.3× real-time** per 30 s window (`30.2×` on 25.68 s EN in `hybrid_q4`, `34.4×` on 10 s EN with `WHISPER_DYNAMIC=1`, `610+ tok/s` decode) and **6.62%** 9-language FLEURS WER/CER in **`q8_0`** (`1.03 GiB` GPU; `729 MiB` in `q4_1`), auto-detected by `lunatic-local transcribe` (see [Whisper v3 recipe](recipes/whisper-v3/whisper-v3-apple-silicon.md)).
 
 ### Flint v1.1 on a 16 GiB M4 (experimental mixed precision)
 

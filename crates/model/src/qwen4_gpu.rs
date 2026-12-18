@@ -383,20 +383,8 @@ impl DenseW {
                 let p = if nb1_q6k {
                     pipe_kq_contig_m_spec(gpu, self.canon, m, 1, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 } else if m == 1 {
-                    let (fmt, cb, pb) = match self.canon {
-                        Canonical::Q2K => (2, 64, 20),
-                        Canonical::Q3K => (3, 96, 14),
-                        Canonical::Q4K => (5, 128, 16),
-                        Canonical::Q5K => (6, 160, 16),
-                        _ => (7, 192, 18),
-                    };
-                    gpu.new_pipe(
-                        kernels::KQ_SPV,
-                        &[&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]],
-                        8,
-                        256,
-                        &[(0, fmt), (1, cb), (2, pb)],
-                    )?
+                    kernels::inkling::pipe_kq_single(gpu, self.canon, self.k,
+                        [&keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out]])?
                 } else {
                     pipe_kq_contig_m(gpu, self.canon, m, &keep[self.ci], &keep[self.pi], &keep[q8], &keep[sa], &keep[out])?
                 };
@@ -1350,7 +1338,7 @@ impl Qwen4Gpu {
         let i_idx_pool = alloc_bytes(&mut keep, gpu, (n_qsa_total * max_pool * idx_hd * 2) as u64)?;
         let i_idx_scores = alloc_f32(&mut keep, gpu, m_cap * max_pool)?;
         let i_idx_sel = alloc_f32(&mut keep, gpu, m_cap * top_blk)?;
-        let qsa_dec_sk = 8usize;
+        let qsa_dec_sk = if use_qsa_wave32(gpu) { 32usize } else { 8 };
         let i_qsa_part_o = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * hd)?;
         let i_qsa_part_ml = alloc_f32(&mut keep, gpu, m_cap * qsa_dec_sk * nh * 2)?;
 
@@ -1737,7 +1725,7 @@ impl Qwen4Gpu {
                     }
 
                     // Split-K (SK=8) GQA-8 XMX Decode Attention (8x less KV reads + 32x fewer barriers!) + Reduce/Gate/Quant!
-                    if gpu.coopmat.supported && gpu.coopmat.f16_m == 8 {
+                    if (gpu.coopmat.supported && gpu.coopmat.f16_m == 8) || (hd == 256 && use_qsa_wave32(gpu)) {
                         let p_dec0 = push_pipe(
                             pipes,
                             pipe_q4_qsa_dec_xmx(gpu, 0, kv_q8, &keep[i_q_buf], &keep[i_kv_cache], &keep[i_idx_sel], &keep[i_qsa_part_o], &keep[i_qsa_part_ml], &keep[frame_buf])?,

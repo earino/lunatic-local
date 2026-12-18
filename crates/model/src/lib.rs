@@ -50,6 +50,9 @@ mod qwen4_prefill;
 pub mod sample;
 #[cfg(feature = "vulkan")]
 pub mod vision;
+pub mod whisper;
+#[cfg(feature = "vulkan")]
+pub mod whisper_gpu;
 
 pub use blocks::{validate, BlockKind, Inventory};
 pub use config::Config;

@@ -676,6 +676,7 @@ impl NemotronAsrGpu {
         }
 
         let mut out_ids = Vec::with_capacity(t_enc);
+        let mut out_frames = Vec::with_capacity(t_enc);
         let mut toks_buf = [0u32; 8];
         let mut t = 0usize;
         let mut syms_at_t = 0usize;
@@ -703,6 +704,7 @@ impl NemotronAsrGpu {
                     syms_at_t = 0;
                 } else {
                     out_ids.push(tok);
+                    out_frames.push((tok, t));
                     pred_tok = tok;
                     need_pred = true;
                     syms_at_t += 1;
@@ -716,7 +718,7 @@ impl NemotronAsrGpu {
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        let text = self.tok.decode(&out_ids);
+        let (text, words) = self.tok.decode_with_word_timestamps(&out_frames, 0.08, audio_s);
 
         Ok((
             text,
@@ -729,6 +731,8 @@ impl NemotronAsrGpu {
                 total_ms,
                 enc_frames: t_enc,
                 n_tokens: out_ids.len(),
+                words,
+                timestamps_exact: true,
             },
         ))
     }
@@ -740,12 +744,19 @@ impl NemotronAsrGpu {
             return Ok((txt, tm));
         }
         let mut texts = Vec::with_capacity(chunks.len());
-        let mut total = CohereTiming { audio_s: pcm.len() as f64 / SAMPLE_RATE as f64, ..Default::default() };
+        let mut total = CohereTiming { audio_s: pcm.len() as f64 / SAMPLE_RATE as f64, timestamps_exact: true, ..Default::default() };
+        let mut offset_s = 0.0f64;
         for ch in chunks {
             let (txt, _, tm) = self.transcribe_chunk(gpu, ch, lang)?;
             if !txt.is_empty() {
                 texts.push(txt);
             }
+            for mut w in tm.words {
+                w.start = ((w.start + offset_s) * 100.0).round() / 100.0;
+                w.end = ((w.end + offset_s) * 100.0).round() / 100.0;
+                total.words.push(w);
+            }
+            offset_s += tm.audio_s;
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
             total.dec_ms += tm.dec_ms;

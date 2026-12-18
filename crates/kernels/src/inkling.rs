@@ -183,6 +183,27 @@ pub fn pipe_kq_contig_m(
     pipe_kq_contig_m_spec(gpu, canon, m, 0, codes, params, q8, sa, out)
 }
 
+/// Fixed-width M=1 projections: let RADV fold row strides and unroll short
+/// sweeps. Q4_K did not benefit from specialization on the 890M.
+pub fn pipe_kq_single(gpu: &Gpu, canon: quant::Canonical, k: u32, bufs: [&Buf; 5]) -> Result<Pipe> {
+    let (fmt, cb, pb) = kq_layout(canon)?;
+    let spec = [(0, fmt), (1, cb), (2, pb), (5, k / 256)];
+    let specialize = crate::qwen4::use_qsa_wave32(gpu)
+        && matches!(canon, quant::Canonical::Q5K | quant::Canonical::Q6K);
+    gpu.new_pipe(crate::KQ_SPV, &bufs, 8, 256, &spec[..if specialize { 4 } else { 3 }])
+}
+
+fn kq_layout(canon: quant::Canonical) -> Result<(u32, u32, u32)> {
+    Ok(match canon {
+        quant::Canonical::Q2K => (2, 64, 20),
+        quant::Canonical::Q3K => (3, 96, 14),
+        quant::Canonical::Q4K => (5, 128, 16),
+        quant::Canonical::Q5K => (6, 160, 16),
+        quant::Canonical::Q6K => (7, 192, 18),
+        other => anyhow::bail!("K-quant GEMV: unsupported format {other:?}"),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_kq_contig_m_spec(
     gpu: &Gpu,
@@ -195,14 +216,7 @@ pub fn pipe_kq_contig_m_spec(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
-    let (fmt, cb, pb) = match canon {
-        quant::Canonical::Q2K => (2u32, 64u32, 20u32),
-        quant::Canonical::Q3K => (3u32, 96u32, 14u32),
-        quant::Canonical::Q4K => (5, 128, 16),
-        quant::Canonical::Q5K => (6, 160, 16),
-        quant::Canonical::Q6K => (7, 192, 18),
-        other => anyhow::bail!("pipe_kq_contig_m: unsupported format {other:?}"),
-    };
+    let (fmt, cb, pb) = kq_layout(canon)?;
     anyhow::ensure!(
         spec5_nb == 0 || cfg!(target_os = "macos"),
         "pipe_kq_contig_m_spec: non-zero spec5_nb ({spec5_nb}) is only supported on Metal (macOS)"

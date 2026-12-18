@@ -90,7 +90,7 @@ float ue4m3_half(uint u) {
     return (u == 0x7Fu) ? 0.0 : val;
 }
 
-const float IQ4NL_LUT[16] = float[16](
+const float IQ4NL_VALUES[16] = float[16](
     -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
        1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
 );
@@ -112,6 +112,13 @@ void unpack_iq_scaled(uint g, uint sgn4, float dl, out f16vec2 w0, out f16vec2 w
         float((g >> 24u) & 0xFFu) * (((sgn4 & 8u) != 0u) ? -dl : dl));
 }
 
+// Dynamic indexing of a constant array can expand into a select tree on
+// RADV. Stage the 16 values once per workgroup for the entire K sweep.
+#ifdef RDNA3_WMMA
+shared float IQ4NL_LUT[16];
+#else
+#define IQ4NL_LUT IQ4NL_VALUES
+#endif
 void load_w_tile(uint r_base, uint k0, uint total_rows) {
     uint tid = gl_LocalInvocationID.x;
     uint sub = tid & 3u;           // 4 threads/row -> 4 f16vec2 (8 weights) per thread, 100% coalesced!
@@ -524,6 +531,10 @@ void load_x_tile(uint n_base, uint k0) {
 void main() {
     uint tid = gl_LocalInvocationID.x;
 #ifdef RDNA3_WMMA
+    if (FMT == 8u || FMT == 22u) {
+        if (tid < 16u) IQ4NL_LUT[tid] = IQ4NL_VALUES[tid];
+        barrier();
+    }
     uint sg = tid >> 5u;
     uint lane = tid & 31u;
     uint col = lane & 15u;

@@ -225,6 +225,12 @@ pub struct PcQ4QsaFa {
     pub tmask_stride: u32,
 }
 
+#[cfg(not(target_os = "macos"))]
+fn int8_qk(gpu: &Gpu, kv_q8: bool) -> bool {
+    kv_q8 && use_qsa_wave32(gpu) && gpu.coop_mat_i8_rdna3
+        && std::env::var("LUNATIC_QSA_INT8").as_deref() == Ok("1")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_fa_opt(
     gpu: &Gpu,
@@ -239,8 +245,13 @@ pub fn pipe_q4_qsa_fa_opt(
     tmask: &Buf,
 ) -> Result<Pipe> {
     let use_w32 = gpu.coopmat.f16_m == 16;
+    let shader = if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV };
+    #[cfg(not(target_os = "macos"))]
+    let shader = if int8_qk(gpu, kv_q8) {
+        &include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_int8.spv"))[..]
+    } else { shader };
     gpu.new_pipe_sg(
-        if use_w32 { QWEN4_QSA_FA_WMMA_SPV } else { QWEN4_QSA_FA_SPV },
+        shader,
         &[q_buf, gate, kv_cache, out_f16, frame, smask, tmask],
         32,
         256,
@@ -283,6 +294,18 @@ pub fn pipe_q4_qsa_fa_sparse(
     frame: &Buf,
     union_blks: &Buf,
 ) -> Result<Pipe> {
+    #[cfg(not(target_os = "macos"))]
+    if use_qsa_wave32(gpu) {
+        return gpu.new_pipe_sg(
+            if int8_qk(gpu, kv_q8) {
+                include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather_int8.spv"))
+            } else {
+                include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_fa_wmma_gather.spv"))
+            },
+            &[q_buf, gate, kv_cache, out_f16, frame, union_blks], 28, 256,
+            &[(0, kv_q8 as u32)], 32,
+        );
+    }
     gpu.new_pipe_sg(
         QWEN4_QSA_FA_SPARSE_SPV,
         &[q_buf, gate, kv_cache, out_f16, frame, union_blks],
@@ -305,6 +328,12 @@ pub struct PcQ4QsaDecXmx {
     pub scale: f32,
 }
 
+/// Wave32 uses one subgroup per query head, not a cooperative matrix.
+pub fn use_qsa_wave32(gpu: &Gpu) -> bool {
+    !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16 && gpu.has_ssc
+        && gpu.subgroup.1 <= 32 && gpu.subgroup.2 >= 32
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn pipe_q4_qsa_dec_xmx(
     gpu: &Gpu,
@@ -317,6 +346,14 @@ pub fn pipe_q4_qsa_dec_xmx(
     b4: &Buf,
     b5: &Buf,
 ) -> Result<Pipe> {
+    #[cfg(not(target_os = "macos"))]
+    if use_qsa_wave32(gpu) {
+        return gpu.new_pipe_sg(
+            include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_dec_wave32.spv")),
+            &[b0, b1, b2, b3, b4, b5], 28, 256,
+            &[(0, spec_op), (1, kv_q8 as u32)], 32,
+        );
+    }
     let wg = if spec_op == 0 { 128u32 } else { 256u32 };
     gpu.new_pipe_sg(
         QWEN4_QSA_DEC_XMX_SPV,
@@ -350,6 +387,14 @@ pub fn pipe_q4_qsa_idx(
     frame: &Buf,
 ) -> Result<Pipe> {
     let wg = if spec_op == 0 { 128u32 } else { 256u32 };
+    #[cfg(not(target_os = "macos"))]
+    if use_qsa_wave32(gpu) {
+        return gpu.new_pipe_sg(
+            include_bytes!(concat!(env!("OUT_DIR"), "/qwen4_qsa_idx_wmma.spv")),
+            &[idx_q_f16, idx_pool, scores_f16, sel_blocks, frame], 24, wg,
+            &[(0, spec_op), (1, wg)], 32,
+        );
+    }
     gpu.new_pipe_sg(
         QWEN4_QSA_IDX_SPV,
         &[idx_q_f16, idx_pool, scores_f16, sel_blocks, frame],

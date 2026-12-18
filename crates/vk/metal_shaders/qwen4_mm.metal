@@ -1018,8 +1018,8 @@ kernel void main0(
     }
     return;
 #else
-#if USE_M5_NAX && SPEC_2 == 0u && SPEC_6 == 0u
-    // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path!
+#if USE_M5_NAX && (SPEC_2 == 0u || SPEC_2 == 1u) && SPEC_6 == 0u
+    // Metal 4 M5 GPU Neural Accelerator (NAX) `matmul2d` cooperative_tensor path (F32 & F16 outputs)!
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
         int(SUB_M), int(SUB_N), int(BK), false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
@@ -1058,7 +1058,12 @@ kernel void main0(
             uint row = r_base + m_off + uint(coords[0]);
             uint tok = n_base + n_off + uint(coords[1]);
             if (row < pc.M && tok < pc.N) {
-                yf[sk_off_nax + tok * pc.M + row] = cT[i] * ws_nax;
+                float val = cT[i] * ws_nax;
+#if SPEC_2 == 1u
+                reinterpret_cast<device half*>(y_raw)[sk_off_nax + tok * pc.M + row] = half(val);
+#else
+                yf[sk_off_nax + tok * pc.M + row] = val;
+#endif
             }
         }
     }

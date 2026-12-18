@@ -90,6 +90,7 @@ sidecar = { path = "../sidecar" }
 kernels = { path = "../kernels", optional = true }
 vk = { path = "../vk", optional = true }
 serve = { path = "../serve", default-features = false }
+serde_json.workspace = true
 tokenizer = { path = "../tokenizer" }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 half.workspace = true

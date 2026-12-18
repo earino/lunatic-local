@@ -66,7 +66,17 @@ impl Cache {
                 Err(_) => return Self::default(),
             }
         }
-        Self::start(dir.join(format!(".lunatic-{variant}.asrc")), &header)
+        let cache_path = if let Some(dir_override) = std::env::var_os("LUNATIC_ASR_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+        {
+            let root = PathBuf::from(dir_override);
+            let _ = std::fs::create_dir_all(&root);
+            let h = crc32fast::hash(&header);
+            root.join(format!("lunatic-{variant}-{h:08x}.asrc"))
+        } else {
+            dir.join(format!(".lunatic-{variant}.asrc"))
+        };
+        Self::start(cache_path, &header)
     }
 
     fn start(path: PathBuf, header: &[u8]) -> Self {

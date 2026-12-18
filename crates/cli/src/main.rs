@@ -28,6 +28,8 @@ fn open_or_build(model: &Path, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
+  lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
+  lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
   lunatic-local info <model.gguf> [--ctx N] [--slots N] [--tp 1|2]
@@ -82,9 +84,39 @@ fn main() -> Result<()> {
     } else if ple_cpu {
         std::env::set_var("LUNATIC_PLE_MODE", "cpu");
     }
+    if args.iter().any(|a| a == "--leading-space-words") {
+        std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1");
+    }
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
     match positional.first().copied() {
+        Some("catalog") => {
+            let kind = flag_str("--type")
+                .map(|s| lunatic_local::catalog::ModelKind::parse(&s))
+                .transpose()?;
+            let filter = lunatic_local::catalog::CatalogFilter {
+                hardware: flag_str("--hardware"),
+                kind,
+                model: flag_str("--model"),
+                all_quants: args.iter().any(|a| a == "--all-quants"),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            print!("{}", lunatic_local::catalog::render_catalog(&filter)?);
+        }
+        Some("probe") => {
+            let kind = flag_str("--type")
+                .map(|s| lunatic_local::catalog::ModelKind::parse(&s))
+                .transpose()?;
+            let opts = lunatic_local::probe::ProbeOptions {
+                ctx: flag("--ctx", 8192) as u32,
+                slots: flag("--slots", 1) as u32,
+                kind,
+                show_all: args.iter().any(|a| a == "--all"),
+                json: args.iter().any(|a| a == "--json"),
+            };
+            let host = lunatic_local::probe::detect_host();
+            print!("{}", lunatic_local::probe::render_probe(&host, &opts)?);
+        }
         Some("sidecar") => {
             let model = positional.get(2).context("model path required")?;
             let align = flag("--align", DEFAULT_SIDECAR_ALIGN);
@@ -250,6 +282,17 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
+            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            if model_path.is_dir() {
+                let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
+                if let Some((asr_model, model_name)) = lunatic_local::asr_http::detect_asr_model(model_path, &quant_s)? {
+                    let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
+                    let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
+                    let max_tokens = flag("--max-tokens", 448) as usize;
+                    let engine = lunatic_local::asr::Engine::load(model_path, asr_model, device)?;
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, model_name, engine, mode, max_tokens);
+                }
+            }
             let default_effort = flag_str("--reasoning-effort");
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
@@ -304,31 +347,29 @@ fn main() -> Result<()> {
         }
         #[cfg(any(feature = "cuda", feature = "vulkan"))]
         Some("transcribe") => {
-            use lunatic_local::asr::{Engine, Model};
+            use lunatic_local::asr::Engine;
+            use lunatic_local::asr_http::{detect_asr_model, run_stdin_jsonl};
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
-            let wav_path = Path::new(positional.get(2).context("WAV audio path required")?);
             let lang = flag_str("--lang");
             let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
             let quant_s = flag_str("--quant").unwrap_or_else(|| "q4_1".into());
             let max_tokens = flag("--max-tokens", 448) as usize;
-            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
-            let cfg_txt = std::fs::read_to_string(model_dir.join("config.json"))
-                .with_context(|| format!("read {}/config.json", model_dir.display()))?;
             let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let model = if cfg_txt.contains("\"cohere_asr_v2\"") {
-                Model::Cohere(model::cohere_asr::CohereQuant::from_str(&quant_s)?)
-            } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
-                Model::Nemotron(model::cohere_asr::WeightFmt::from_str(&quant_s)?)
-            } else {
-                anyhow::bail!("unsupported ASR model in {} (expected cohere_asr_v2 or nemotron3_5_asr)", model_dir.display());
-            };
+            let (model, _) = detect_asr_model(model_dir, &quant_s)?
+                .with_context(|| format!("unsupported ASR model in {} (expected cohere_asr_v2, nemotron3_5_asr, or whisper)", model_dir.display()))?;
             let mut engine = Engine::load(model_dir, model, device)?;
-            let (text, tm) = engine.transcribe(&pcm, lang.as_deref(), &mode, max_tokens)?;
-            eprintln!(
-                "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
-                tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
-            );
-            println!("{text}");
+            if args.iter().any(|a| a == "--stdin-jsonl") {
+                run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
+            } else {
+                let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
+                let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
+                let (text, tm) = engine.transcribe(&pcm, lang.as_deref(), &mode, max_tokens)?;
+                eprintln!(
+                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                    tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
+                );
+                println!("{text}");
+            }
         }
         _ => usage(),
     }
