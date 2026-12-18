@@ -100,6 +100,20 @@ fn asr_ops_cubin_is_embedded_for_both_sm86_and_sm120a() -> Result<()> {
         "asr_nem_lstm_update",
         "asr_nem_dec_proj_f16",
         "asr_nem_mamba2_step",
+        "asr_whisp_im2col_f16",
+        "asr_whisp_bias_gelu_f16",
+        "asr_whisp_conv2_pos_init",
+        "asr_whisp_enc_layernorm_f16",
+        "asr_whisp_enc_qkv_bias_split",
+        "asr_whisp_enc_attn_d64",
+        "asr_whisp_cross_kv_split",
+        "asr_whisp_dec_embed",
+        "asr_whisp_dec_layernorm_q8",
+        "asr_whisp_dec_self_attn_d64",
+        "asr_whisp_dec_cross_attn_d64",
+        "asr_whisp_dec_cross_attn_d64_split",
+        "asr_whisp_dec_cross_attn_d64_reduce",
+        "asr_whisp_dec_bias_gelu_q8",
     ];
     assert!(!cuda::CUBIN_TABLES.is_empty());
     for &(arch, tbl) in cuda::CUBIN_TABLES {
@@ -420,5 +434,128 @@ fn asr_nem_mamba2_cuda_step_matches_cpu_reference() -> Result<()> {
     let max_err_s = got_st.iter().zip(&st_cpu).map(|(u, v)| (u - v).abs()).fold(0.0f32, f32::max);
     assert!(max_err_y < 1e-5, "Mamba-2 CUDA y max_err={max_err_y}");
     assert!(max_err_s < 1e-5, "Mamba-2 CUDA state max_err={max_err_s}");
+    Ok(())
+}
+
+#[test]
+fn asr_whisper_enc_attn_d64_and_dec_attns_match_cpu() -> Result<()> {
+    let Some((_dev, ctx, stream, kernels)) = maybe_gpu() else { return Ok(()); };
+    // 1. Encoder Bidirectional FlashAttention-2 (Dh=64, non-multiple of 64 tail stress: T=150!)
+    let (h_heads, t_len, dh) = (20usize, 150usize, 64usize);
+    let scale = 1.0f32 / (dh as f32).sqrt();
+    let q = gen_f32(h_heads * t_len * dh, 51, 0.7);
+    let k = gen_f32(h_heads * t_len * dh, 73, 0.7);
+    let v = gen_f32(h_heads * t_len * dh, 97, 0.7);
+    let to_h = |arr: &[f32]| -> Vec<u16> { arr.iter().map(|&x| f16::from_f32(x).to_bits()).collect() };
+    let (qh, kh, vh) = (to_h(&q), to_h(&k), to_h(&v));
+
+    let dq = DeviceBuffer::alloc(&ctx, qh.len() * 2)?; dq.write(0, bytemuck::cast_slice(&qh))?;
+    let dk = DeviceBuffer::alloc(&ctx, kh.len() * 2)?; dk.write(0, bytemuck::cast_slice(&kh))?;
+    let dv = DeviceBuffer::alloc(&ctx, vh.len() * 2)?; dv.write(0, bytemuck::cast_slice(&vh))?;
+    let dout = DeviceBuffer::alloc(&ctx, t_len * h_heads * dh * 2)?;
+
+    let mut args = AsrOpArgs {
+        b0: dq.ptr(), b1: dk.ptr(), b2: dv.ptr(), b3: dout.ptr(),
+        a0: t_len as u32, a1: h_heads as u32, f0: scale,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(
+            "asr_whisp_enc_attn_d64",
+            &LaunchConfig::new([t_len.div_ceil(64) as u32, h_heads as u32, 1], [128, 1, 1], &stream),
+            &mut args,
+        )?;
+    }
+    stream.synchronize()?;
+    let mut got_u16 = vec![0u16; t_len * h_heads * dh];
+    dout.read(0, bytemuck::cast_slice_mut(&mut got_u16))?;
+    let got: Vec<f32> = got_u16.iter().map(|&b| f16::from_bits(b).to_f32()).collect();
+
+    let mut ref_o = vec![0.0f32; t_len * h_heads * dh];
+    for h in 0..h_heads {
+        for qt in 0..t_len {
+            let mut scores = vec![0.0f32; t_len];
+            let mut mx = f32::NEG_INFINITY;
+            for kt in 0..t_len {
+                let mut s = 0.0f32;
+                for d in 0..dh {
+                    s += f16::from_bits(qh[(h * t_len + qt) * dh + d]).to_f32()
+                        * f16::from_bits(kh[(h * t_len + kt) * dh + d]).to_f32();
+                }
+                s *= scale;
+                scores[kt] = s;
+                mx = mx.max(s);
+            }
+            let mut sum = 0.0f32;
+            for s in &mut scores { *s = (*s - mx).exp(); sum += *s; }
+            for d in 0..dh {
+                let mut acc = 0.0f32;
+                for kt in 0..t_len {
+                    acc += (scores[kt] / sum) * f16::from_bits(vh[(h * t_len + kt) * dh + d]).to_f32();
+                }
+                ref_o[qt * (h_heads * dh) + h * dh + d] = acc;
+            }
+        }
+    }
+    let max_err = got.iter().zip(&ref_o).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    let cos = cosine(&got, &ref_o);
+    assert!(cos > 0.9999 && max_err < 3e-3, "asr_whisp_enc_attn_d64: cos={cos:.6} max_err={max_err:.5}");
+
+    // 2. Decoder Cross-Attention (F32 out + fused Q8_0 out parity!)
+    let d_m = h_heads * dh;
+    let q_dec = gen_f32(d_m, 333, 0.9);
+    let dq_dec = DeviceBuffer::alloc(&ctx, d_m * 4)?; dq_dec.write(0, bytemuck::cast_slice(&q_dec))?;
+    let d_state = DeviceBuffer::alloc(&ctx, 16)?;
+    d_state.write(0, bytemuck::cast_slice(&[0u32, 0u32, t_len as u32, 0u32]))?;
+    let d_out_f32 = DeviceBuffer::alloc(&ctx, d_m * 4)?;
+    let q8_ds_off = d_m.next_multiple_of(256);
+    let d_out_q8 = DeviceBuffer::alloc(&ctx, q8_ds_off + (d_m / 32) * 8)?;
+
+    let mut ca_f32 = AsrOpArgs {
+        b0: dq_dec.ptr(), b1: dk.ptr(), b2: dv.ptr(), b3: d_state.ptr(), b4: d_out_f32.ptr(),
+        a0: d_m as u32, a1: 0, f0: scale, ..Default::default()
+    };
+    let mut ca_q8 = AsrOpArgs {
+        b0: dq_dec.ptr(), b1: dk.ptr(), b2: dv.ptr(), b3: d_state.ptr(), b4: d_out_q8.ptr(),
+        a0: d_m as u32, a1: q8_ds_off as u32, f0: scale, ..Default::default()
+    };
+    unsafe {
+        kernels.launch("asr_whisp_dec_cross_attn_d64", &LaunchConfig::new([h_heads as u32, 1, 1], [256, 1, 1], &stream), &mut ca_f32)?;
+        kernels.launch("asr_whisp_dec_cross_attn_d64", &LaunchConfig::new([h_heads as u32, 1, 1], [256, 1, 1], &stream), &mut ca_q8)?;
+    }
+    stream.synchronize()?;
+    let mut got_ca = vec![0.0f32; d_m];
+    d_out_f32.read(0, bytemuck::cast_slice_mut(&mut got_ca))?;
+    let mut q8_bytes = vec![0i8; d_m];
+    let mut ds_pairs = vec![[0.0f32; 2]; d_m / 32];
+    d_out_q8.read(0, bytemuck::cast_slice_mut(&mut q8_bytes))?;
+    d_out_q8.read(q8_ds_off, bytemuck::cast_slice_mut(&mut ds_pairs))?;
+    let mut deq_ca = vec![0.0f32; d_m];
+    for g in 0..(d_m / 32) {
+        let d = ds_pairs[g][0];
+        for j in 0..32 { deq_ca[g * 32 + j] = (q8_bytes[g * 32 + j] as f32) * d; }
+    }
+    assert!(cosine(&got_ca, &deq_ca) > 0.9995, "Whisper dec cross-attn fused Q8 diverged from F32");
+
+    // 3. Split-K (S=8) FlashDecoding Cross-Attention parity vs single-CTA reference!
+    let splits = 8u32;
+    let d_part = DeviceBuffer::alloc(&ctx, h_heads * (splits as usize) * 66 * 4)?;
+    let d_out_sp = DeviceBuffer::alloc(&ctx, d_m * 4)?;
+    let mut sp1 = AsrOpArgs {
+        b0: dq_dec.ptr(), b1: dk.ptr(), b2: dv.ptr(), b3: d_state.ptr(), b4: d_part.ptr(),
+        a0: splits, f0: scale, ..Default::default()
+    };
+    let mut sp2 = AsrOpArgs {
+        b0: d_part.ptr(), b1: d_out_sp.ptr(), a0: splits, a1: 0, ..Default::default()
+    };
+    unsafe {
+        kernels.launch("asr_whisp_dec_cross_attn_d64_split", &LaunchConfig::new([h_heads as u32, splits, 1], [128, 1, 1], &stream), &mut sp1)?;
+        kernels.launch("asr_whisp_dec_cross_attn_d64_reduce", &LaunchConfig::new([h_heads as u32, 1, 1], [64, 1, 1], &stream), &mut sp2)?;
+    }
+    stream.synchronize()?;
+    let mut got_sp = vec![0.0f32; d_m];
+    d_out_sp.read(0, bytemuck::cast_slice_mut(&mut got_sp))?;
+    let sp_err = got_sp.iter().zip(&got_ca).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(sp_err < 1e-4 && cosine(&got_sp, &got_ca) > 0.99999, "Split-K cross-attn diverged: err={sp_err}");
     Ok(())
 }

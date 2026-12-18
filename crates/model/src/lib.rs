@@ -1,10 +1,9 @@
 //! Model graphs, hyperparameters, CPU reference oracles, and Vulkan decode
 //! engines for `lunatic-local` (`qwen35`, `inkling2_loop`, and `dflash`/DSpark).
+pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
 pub mod cohere_asr;
-#[cfg(feature = "vulkan")]
-mod asr_cache;
 #[cfg(feature = "vulkan")]
 pub mod cohere_asr_gpu;
 pub mod cohere_audio;

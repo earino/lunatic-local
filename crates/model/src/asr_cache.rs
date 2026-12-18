@@ -36,7 +36,7 @@ pub(crate) fn stamp_file(out: &mut Vec<u8>, path: &Path, file: &File) -> io::Res
 }
 
 #[derive(Default)]
-pub(crate) struct Cache {
+pub struct Cache {
     path: PathBuf,
     reader: Option<Mmap>,
     offset: usize,

@@ -4,6 +4,7 @@
 
 use anyhow::{bail, Result};
 use half::f16;
+use model::asr_cache::Cache;
 use model::cohere_asr::{quantize_q4_1_rows, CohereTiming, WeightFmt};
 use model::cohere_audio::{split_audio_chunks, MelFrontend, N_MELS, SAMPLE_RATE};
 use model::nemotron_asr::{NemotronAsrConfig, NemotronAsrTokenizer};
@@ -13,8 +14,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::cohere_asr::{
-    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_bytes_buf, upload_f32_buf,
-    upload_u16_buf, AsrMat,
+    alloc_buf, launch_asr_gemm, resolve_asr_device, upload_asr_mat, upload_asr_mat_cached,
+    upload_bytes_buf, upload_f32_buf, upload_u16_buf, AsrMat,
 };
 use crate::params::AsrOpArgs;
 use crate::runtime::{Context, DeviceBuffer, Graph, GraphExec, Kernels, LaunchConfig, Stream};
@@ -157,6 +158,8 @@ impl NemotronAsrCuda {
         let tok = NemotronAsrTokenizer::from_dir(dir)?;
         let st = Safetensors::open_dir(dir)?;
         let mel = MelFrontend::new(None, None);
+        let variant = format!("nemotron-{enc_fmt:?}");
+        let mut cache = Cache::open(dir, &st, &variant);
 
         let mut keep = Vec::new();
         let i_dummy = alloc_buf(&mut keep, &ctx, 64)?;
@@ -185,42 +188,43 @@ impl NemotronAsrCuda {
             layers.push(NemLayerBufs {
                 norm_ff1_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_feed_forward1.weight"))?)?,
                 norm_ff1_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_feed_forward1.bias"))?)?,
-                ff1_l1: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.feed_forward1.linear1.weight"))?, cfg.enc_inter, cfg.enc_dim, enc_fmt)?,
-                ff1_l2: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.feed_forward1.linear2.weight"))?, cfg.enc_dim, cfg.enc_inter, enc_fmt)?,
+                ff1_l1: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff1_1"), cfg.enc_inter, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.feed_forward1.linear1.weight")))?,
+                ff1_l2: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff1_2"), cfg.enc_dim, cfg.enc_inter, enc_fmt, || st.read_f32(&format!("{p}.feed_forward1.linear2.weight")))?,
 
                 norm_att_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_self_att.weight"))?)?,
                 norm_att_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_self_att.bias"))?)?,
-                qkv: upload_asr_mat(
-                    &mut keep, &ctx, i_dummy,
-                    &concat_f32(&st, &[
+                qkv: upload_asr_mat_cached(
+                    &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.qkv"),
+                    3 * cfg.enc_dim, cfg.enc_dim, enc_fmt,
+                    || concat_f32(&st, &[
                         format!("{p}.self_attn.q_proj.weight"),
                         format!("{p}.self_attn.k_proj.weight"),
                         format!("{p}.self_attn.v_proj.weight"),
-                    ])?,
-                    3 * cfg.enc_dim, cfg.enc_dim, enc_fmt,
+                    ]),
                 )?,
-                rel_k: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.self_attn.relative_k_proj.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                rel_k: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.rk"), cfg.enc_dim, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.self_attn.relative_k_proj.weight")))?,
                 bias_u: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.self_attn.bias_u"))?)?,
                 bias_v: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.self_attn.bias_v"))?)?,
-                o_proj: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.self_attn.o_proj.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                o_proj: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.o"), cfg.enc_dim, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.self_attn.o_proj.weight")))?,
 
                 norm_conv_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_conv.weight"))?)?,
                 norm_conv_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_conv.bias"))?)?,
-                pw1: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.conv.pointwise_conv1.weight"))?, 2 * cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                pw1: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.pw1"), 2 * cfg.enc_dim, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.conv.pointwise_conv1.weight")))?,
                 dw_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.conv.depthwise_conv.weight"))?)?,
                 conv_ln_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.conv.norm.weight"))?)?,
                 conv_ln_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.conv.norm.bias"))?)?,
-                pw2: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.conv.pointwise_conv2.weight"))?, cfg.enc_dim, cfg.enc_dim, enc_fmt)?,
+                pw2: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.pw2"), cfg.enc_dim, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.conv.pointwise_conv2.weight")))?,
 
                 norm_ff2_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_feed_forward2.weight"))?)?,
                 norm_ff2_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_feed_forward2.bias"))?)?,
-                ff2_l1: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.feed_forward2.linear1.weight"))?, cfg.enc_inter, cfg.enc_dim, enc_fmt)?,
-                ff2_l2: upload_asr_mat(&mut keep, &ctx, i_dummy, &st.read_f32(&format!("{p}.feed_forward2.linear2.weight"))?, cfg.enc_dim, cfg.enc_inter, enc_fmt)?,
+                ff2_l1: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff2_1"), cfg.enc_inter, cfg.enc_dim, enc_fmt, || st.read_f32(&format!("{p}.feed_forward2.linear1.weight")))?,
+                ff2_l2: upload_asr_mat_cached(&mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff2_2"), cfg.enc_dim, cfg.enc_inter, enc_fmt, || st.read_f32(&format!("{p}.feed_forward2.linear2.weight")))?,
 
                 norm_out_w: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_out.weight"))?)?,
                 norm_out_b: upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.norm_out.bias"))?)?,
             });
         }
+        cache.finish();
 
         // 3. Prompt projector (split W [2048, 1152] into W_h [2048, 1024] + W_p [2048, 128])
         let pl1_all = st.read_f32("prompt_projector.linear_1.weight")?;
@@ -742,6 +746,7 @@ impl NemotronAsrCuda {
         }
 
         let mut out_ids = Vec::with_capacity(t_enc);
+        let mut out_frames: Vec<(u32, usize)> = Vec::with_capacity(t_enc);
         let mut toks_buf = [0u32; 8];
         let mut t = 0usize;
         let mut syms_at_t = 0usize;
@@ -776,6 +781,7 @@ impl NemotronAsrCuda {
                     syms_at_t = 0;
                 } else {
                     out_ids.push(tok);
+                    out_frames.push((tok, t));
                     pred_tok = tok;
                     need_pred = true;
                     syms_at_t += 1;
@@ -789,12 +795,22 @@ impl NemotronAsrCuda {
         }
         let dec_ms = t_dec_start.elapsed().as_secs_f64() * 1e3;
         let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
-        let text = self.tok.decode(&out_ids);
+        let (text, words) = self.tok.decode_with_word_timestamps(&out_frames, 0.08, audio_s);
 
         Ok((
             text,
             out_ids.clone(),
-            CohereTiming { audio_s, mel_ms, enc_ms, dec_ms, total_ms, enc_frames: t_enc, n_tokens: out_ids.len(), ..Default::default() },
+            CohereTiming {
+                audio_s,
+                mel_ms,
+                enc_ms,
+                dec_ms,
+                total_ms,
+                enc_frames: t_enc,
+                n_tokens: out_ids.len(),
+                words,
+                timestamps_exact: true,
+            },
         ))
     }
 
@@ -805,12 +821,23 @@ impl NemotronAsrCuda {
             return Ok((txt, tm));
         }
         let mut texts = Vec::with_capacity(chunks.len());
-        let mut total = CohereTiming { audio_s: pcm.len() as f64 / SAMPLE_RATE as f64, ..Default::default() };
+        let mut total = CohereTiming {
+            audio_s: pcm.len() as f64 / SAMPLE_RATE as f64,
+            timestamps_exact: true,
+            ..Default::default()
+        };
+        let mut offset_s = 0.0f64;
         for ch in chunks {
             let (txt, _, tm) = self.transcribe_chunk(ch, lang)?;
             if !txt.is_empty() {
                 texts.push(txt);
             }
+            for mut w in tm.words {
+                w.start = ((w.start + offset_s) * 1000.0).round() / 1000.0;
+                w.end = ((w.end + offset_s) * 1000.0).round() / 1000.0;
+                total.words.push(w);
+            }
+            offset_s += tm.audio_s;
             total.mel_ms += tm.mel_ms;
             total.enc_ms += tm.enc_ms;
             total.dec_ms += tm.dec_ms;

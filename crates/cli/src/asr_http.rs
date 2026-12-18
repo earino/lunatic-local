@@ -32,7 +32,7 @@ pub fn detect_asr_model(dir: &Path, quant_s: &str) -> Result<Option<(Model, Stri
     } else if cfg_txt.contains("\"nemotron3_5_asr\"") || cfg_txt.contains("\"nemotron_asr_streaming\"") {
         Ok(Some((Model::Nemotron(model::cohere_asr::WeightFmt::from_str(quant_s)?), name)))
     } else {
-        #[cfg(feature = "vulkan")]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         if cfg_txt.contains("\"whisper\"") {
             return Ok(Some((Model::Whisper(model::cohere_asr::CohereQuant::from_str(quant_s)?), name)));
         }

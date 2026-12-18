@@ -57,7 +57,6 @@ pub struct TensorView {
 
 pub struct Safetensors {
     maps: Vec<Mmap>,
-    #[cfg(feature = "vulkan")]
     pub(crate) source_stamp: Option<Vec<u8>>,
     index: HashMap<String, TensorView>,
 }
@@ -93,13 +92,11 @@ impl Safetensors {
     }
 
     pub fn open_files(files: &[PathBuf]) -> Result<Self> {
-        #[cfg(feature = "vulkan")]
         let mut source_stamp = Some(Vec::new());
         let mut maps = Vec::with_capacity(files.len());
         let mut index = HashMap::new();
         for (fi, path) in files.iter().enumerate() {
             let f = File::open(path).with_context(|| format!("open {}", path.display()))?;
-            #[cfg(feature = "vulkan")]
             if let Some(stamp) = &mut source_stamp {
                 if crate::asr_cache::stamp_file(stamp, path, &f).is_err() {
                     source_stamp = None;
@@ -158,8 +155,8 @@ impl Safetensors {
             maps.push(mmap);
         }
         Ok(Self {
-            maps, index,
-            #[cfg(feature = "vulkan")]
+            maps,
+            index,
             source_stamp,
         })
     }

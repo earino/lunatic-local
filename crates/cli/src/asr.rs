@@ -7,7 +7,7 @@ use std::path::Path;
 pub enum Model {
     Cohere(CohereQuant),
     Nemotron(WeightFmt),
-    #[cfg(feature = "vulkan")]
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
     Whisper(CohereQuant),
 }
 
@@ -16,6 +16,8 @@ pub enum Engine {
     CohereCuda(cuda::CohereAsrCuda),
     #[cfg(feature = "cuda")]
     NemotronCuda(cuda::NemotronAsrCuda),
+    #[cfg(feature = "cuda")]
+    WhisperCuda(cuda::WhisperCuda),
     // Drop the engine and its buffers before the device.
     #[cfg(feature = "vulkan")]
     Cohere(model::cohere_asr_gpu::CohereAsrGpu, vk::Gpu),
@@ -32,12 +34,13 @@ impl Engine {
             || device.is_some()
             || cuda::runtime::Device::count().unwrap_or(0) > 0
         {
-            match model {
-                Model::Cohere(q) => return Ok(Self::CohereCuda(cuda::CohereAsrCuda::load(dir, q, device)?)),
-                Model::Nemotron(q) => return Ok(Self::NemotronCuda(cuda::NemotronAsrCuda::load(dir, q, device)?)),
-                #[cfg(feature = "vulkan")]
-                Model::Whisper(_) => {} // Vulkan / Metal only
-            }
+            return Ok(match model {
+                Model::Cohere(q) => Self::CohereCuda(cuda::CohereAsrCuda::load(dir, q, device)?),
+                Model::Nemotron(q) => {
+                    Self::NemotronCuda(cuda::NemotronAsrCuda::load(dir, q, device)?)
+                }
+                Model::Whisper(q) => Self::WhisperCuda(cuda::WhisperCuda::load(dir, q, device)?),
+            });
         }
         #[cfg(feature = "vulkan")]
         {
@@ -85,6 +88,8 @@ impl Engine {
             Self::CohereCuda(e) => e.transcribe(pcm, lang, mode, true, max_tokens),
             #[cfg(feature = "cuda")]
             Self::NemotronCuda(e) => e.transcribe(pcm, lang),
+            #[cfg(feature = "cuda")]
+            Self::WhisperCuda(e) => e.transcribe(pcm, lang, task, max_tokens),
             #[cfg(feature = "vulkan")]
             Self::Cohere(e, gpu) => e.transcribe(gpu, pcm, lang, mode, true, max_tokens),
             #[cfg(feature = "vulkan")]

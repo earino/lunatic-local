@@ -10,6 +10,7 @@
 
 use anyhow::{bail, ensure, Result};
 use half::{bf16, f16};
+use model::asr_cache::Cache;
 use model::cohere_asr::{
     quantize_q4_0_rows, quantize_q4_1_rows, quantize_q5_0_rows, quantize_q8_0_rows, CohereAsrConfig,
     CohereAsrTokenizer, CohereQuant, CohereTiming, WeightFmt,
@@ -98,6 +99,71 @@ pub(crate) fn upload_asr_mat(
         }
         WeightFmt::Bf16 => {
             let bits: Vec<u16> = data_f32.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+            (upload_u16_buf(keep, ctx, &bits)?, i_dummy)
+        }
+    };
+    Ok(AsrMat { ci, pi, fmt, rows: rows as i32, k: k as i32 })
+}
+
+pub(crate) fn asr_packed_sizes(fmt: WeightFmt, rows: usize, k: usize) -> (usize, usize) {
+    let nb = k / 32;
+    match fmt {
+        WeightFmt::Q4_0 => (rows * (k / 2), rows * nb * 2),
+        WeightFmt::Q4_1 => (rows * (k / 2), rows * nb * 4),
+        WeightFmt::Q5_0 => (rows * (k / 2), rows * nb * 6),
+        WeightFmt::Q8_0 => (rows * k, rows * nb * 2),
+        WeightFmt::F16 | WeightFmt::Bf16 => (rows * k * 2, 0),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn upload_asr_mat_cached(
+    keep: &mut Vec<DeviceBuffer>,
+    ctx: &Context,
+    cache: &mut Cache,
+    i_dummy: usize,
+    key: &str,
+    rows: usize,
+    k: usize,
+    fmt: WeightFmt,
+    load_f32: impl FnOnce() -> Result<Vec<f32>>,
+) -> Result<AsrMat> {
+    let (ca, cb) = asr_packed_sizes(fmt, rows, k);
+    if let Some((a, b)) = cache.get(key.as_bytes(), ca, cb) {
+        let ci = upload_bytes_buf(keep, ctx, a)?;
+        let pi = if b.is_empty() { i_dummy } else { upload_bytes_buf(keep, ctx, b)? };
+        return Ok(AsrMat { ci, pi, fmt, rows: rows as i32, k: k as i32 });
+    }
+    let data = load_f32()?;
+    let (ci, pi) = match fmt {
+        WeightFmt::Q4_0 => {
+            let (codes, params) = quantize_q4_0_rows(&data, rows, k);
+            cache.put(key.as_bytes(), &codes, bytemuck::cast_slice(&params));
+            (upload_bytes_buf(keep, ctx, &codes)?, upload_u16_buf(keep, ctx, &params)?)
+        }
+        WeightFmt::Q4_1 => {
+            let (codes, params) = quantize_q4_1_rows(&data, rows, k);
+            cache.put(key.as_bytes(), &codes, bytemuck::cast_slice(&params));
+            (upload_bytes_buf(keep, ctx, &codes)?, upload_u16_buf(keep, ctx, &params)?)
+        }
+        WeightFmt::Q5_0 => {
+            let (codes, params) = quantize_q5_0_rows(&data, rows, k);
+            cache.put(key.as_bytes(), &codes, bytemuck::cast_slice(&params));
+            (upload_bytes_buf(keep, ctx, &codes)?, upload_u16_buf(keep, ctx, &params)?)
+        }
+        WeightFmt::Q8_0 => {
+            let (codes, params) = quantize_q8_0_rows(&data, rows, k);
+            cache.put(key.as_bytes(), &codes, bytemuck::cast_slice(&params));
+            (upload_bytes_buf(keep, ctx, &codes)?, upload_u16_buf(keep, ctx, &params)?)
+        }
+        WeightFmt::F16 => {
+            let bits: Vec<u16> = data.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
+            cache.put(key.as_bytes(), bytemuck::cast_slice(&bits), &[]);
+            (upload_u16_buf(keep, ctx, &bits)?, i_dummy)
+        }
+        WeightFmt::Bf16 => {
+            let bits: Vec<u16> = data.iter().map(|&x| bf16::from_f32(x).to_bits()).collect();
+            cache.put(key.as_bytes(), bytemuck::cast_slice(&bits), &[]);
             (upload_u16_buf(keep, ctx, &bits)?, i_dummy)
         }
     };
@@ -328,6 +394,8 @@ impl CohereAsrCuda {
 
         let enc_mode = quant.enc;
         let dec_mode = quant.dec;
+        let variant = format!("cohere-{enc_mode:?}-{dec_mode:?}");
+        let mut cache = Cache::open(dir, &st, &variant);
         let mut keep = Vec::new();
         let i_dummy = alloc_buf(&mut keep, &ctx, 64)?;
 
@@ -390,60 +458,60 @@ impl CohereAsrCuda {
                 dw_b_folded[c] = (dw_b_raw[c] - bn_mean[c]) * s + bn_b[c];
             }
 
-            let ff1_gu = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[format!("{p}.feed_forward1.gate_proj.weight"), format!("{p}.feed_forward1.up_proj.weight")])?,
+            let ff1_gu = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff1_gu"),
                 2 * cfg.enc_inter, cfg.enc_dim, enc_mode,
+                || concat_f32(&st, &[format!("{p}.feed_forward1.gate_proj.weight"), format!("{p}.feed_forward1.up_proj.weight")]),
             )?;
             let ff1_gu_b = upload_f32_buf(
                 &mut keep, &ctx,
                 &concat_f32(&st, &[format!("{p}.feed_forward1.gate_proj.bias"), format!("{p}.feed_forward1.up_proj.bias")])?,
             )?;
-            let ff1_dn = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.feed_forward1.down_proj.weight"))?,
+            let ff1_dn = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff1_dn"),
                 cfg.enc_dim, cfg.enc_inter, enc_mode,
+                || st.read_f32(&format!("{p}.feed_forward1.down_proj.weight")),
             )?;
             let ff1_dn_b = upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.feed_forward1.down_proj.bias"))?)?;
 
-            let qkv = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[
+            let qkv = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.qkv"),
+                3 * cfg.enc_dim, cfg.enc_dim, enc_mode,
+                || concat_f32(&st, &[
                     format!("{p}.self_attn.linear_q.weight"),
                     format!("{p}.self_attn.linear_k.weight"),
                     format!("{p}.self_attn.linear_v.weight"),
-                ])?,
-                3 * cfg.enc_dim, cfg.enc_dim, enc_mode,
+                ]),
             )?;
-            let o_proj = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.self_attn.linear_out.weight"))?,
+            let o_proj = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.o"),
                 cfg.enc_dim, cfg.enc_dim, enc_mode,
+                || st.read_f32(&format!("{p}.self_attn.linear_out.weight")),
             )?;
-            let pw1 = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.conv.pointwise_conv1.weight"))?,
+            let pw1 = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.pw1"),
                 2 * cfg.enc_dim, cfg.enc_dim, enc_mode,
+                || st.read_f32(&format!("{p}.conv.pointwise_conv1.weight")),
             )?;
-            let pw2 = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.conv.pointwise_conv2.weight"))?,
+            let pw2 = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.pw2"),
                 cfg.enc_dim, cfg.enc_dim, enc_mode,
+                || st.read_f32(&format!("{p}.conv.pointwise_conv2.weight")),
             )?;
 
-            let ff2_gu = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[format!("{p}.feed_forward2.gate_proj.weight"), format!("{p}.feed_forward2.up_proj.weight")])?,
+            let ff2_gu = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff2_gu"),
                 2 * cfg.enc_inter, cfg.enc_dim, enc_mode,
+                || concat_f32(&st, &[format!("{p}.feed_forward2.gate_proj.weight"), format!("{p}.feed_forward2.up_proj.weight")]),
             )?;
             let ff2_gu_b = upload_f32_buf(
                 &mut keep, &ctx,
                 &concat_f32(&st, &[format!("{p}.feed_forward2.gate_proj.bias"), format!("{p}.feed_forward2.up_proj.bias")])?,
             )?;
-            let ff2_dn = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.feed_forward2.down_proj.weight"))?,
+            let ff2_dn = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("e{l}.ff2_dn"),
                 cfg.enc_dim, cfg.enc_inter, enc_mode,
+                || st.read_f32(&format!("{p}.feed_forward2.down_proj.weight")),
             )?;
             let ff2_dn_b = upload_f32_buf(&mut keep, &ctx, &st.read_f32(&format!("{p}.feed_forward2.down_proj.bias"))?)?;
 
@@ -481,50 +549,50 @@ impl CohereAsrCuda {
         let kv_dim = cfg.dec_kv_heads * cfg.dec_head_dim;
         for l in 0..cfg.dec_layers {
             let p = format!("transf_decoder._decoder.layers.{l}");
-            let self_qkv = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[
+            let self_qkv = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.sqkv"),
+                q_dim + 2 * kv_dim, cfg.dec_dim, dec_mode,
+                || concat_f32(&st, &[
                     format!("{p}.self_attention.q_proj.weight"),
                     format!("{p}.self_attention.k_proj.weight"),
                     format!("{p}.self_attention.v_proj.weight"),
-                ])?,
-                q_dim + 2 * kv_dim, cfg.dec_dim, dec_mode,
+                ]),
             )?;
-            let self_o = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.self_attention.o_proj.weight"))?,
+            let self_o = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.so"),
                 cfg.dec_dim, q_dim, dec_mode,
+                || st.read_f32(&format!("{p}.self_attention.o_proj.weight")),
             )?;
-            let cross_q = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.cross_attention.q_proj.weight"))?,
+            let cross_q = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.cq"),
                 q_dim, cfg.dec_dim, dec_mode,
+                || st.read_f32(&format!("{p}.cross_attention.q_proj.weight")),
             )?;
-            let cross_kv = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[
+            let cross_kv = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.ckv"),
+                2 * q_dim, cfg.dec_dim, WeightFmt::F16,
+                || concat_f32(&st, &[
                     format!("{p}.cross_attention.k_proj.weight"),
                     format!("{p}.cross_attention.v_proj.weight"),
-                ])?,
-                2 * q_dim, cfg.dec_dim, WeightFmt::F16,
+                ]),
             )?;
-            let cross_o = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.cross_attention.o_proj.weight"))?,
+            let cross_o = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.co"),
                 cfg.dec_dim, q_dim, dec_mode,
+                || st.read_f32(&format!("{p}.cross_attention.o_proj.weight")),
             )?;
-            let ffn_gu = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &concat_f32(&st, &[
+            let ffn_gu = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.gu"),
+                2 * cfg.dec_inter, cfg.dec_dim, dec_mode,
+                || concat_f32(&st, &[
                     format!("{p}.ffn.gate_proj.weight"),
                     format!("{p}.ffn.up_proj.weight"),
-                ])?,
-                2 * cfg.dec_inter, cfg.dec_dim, dec_mode,
+                ]),
             )?;
-            let ffn_dn = upload_asr_mat(
-                &mut keep, &ctx, i_dummy,
-                &st.read_f32(&format!("{p}.ffn.down_proj.weight"))?,
+            let ffn_dn = upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, &format!("d{l}.dn"),
                 cfg.dec_dim, cfg.dec_inter, dec_mode,
+                || st.read_f32(&format!("{p}.ffn.down_proj.weight")),
             )?;
 
             let self_kv_bytes = cfg.dec_kv_heads * MAX_DEC_TOKENS * cfg.dec_head_dim * 2;
@@ -552,13 +620,20 @@ impl CohereAsrCuda {
         }
 
         let i_dec_final_norm = upload_f32_buf(&mut keep, &ctx, &st.read_f32("transf_decoder._decoder.final_norm.weight")?)?;
-        let emb_f32 = st.read_f32("transf_decoder._decoder.embedding.token_embedding.weight")?;
-        let emb_f16: Vec<u16> = emb_f32.iter().map(|&x| f16::from_f32(x).to_bits()).collect();
-        let i_embed_f16 = upload_u16_buf(&mut keep, &ctx, &emb_f16)?;
-        let lm_head = match dec_mode {
-            WeightFmt::F16 => AsrMat { ci: i_embed_f16, pi: i_dummy, fmt: WeightFmt::F16, rows: cfg.vocab_size as i32, k: cfg.dec_dim as i32 },
-            other => upload_asr_mat(&mut keep, &ctx, i_dummy, &emb_f32, cfg.vocab_size, cfg.dec_dim, other)?,
+        let emb_f16_w = upload_asr_mat_cached(
+            &mut keep, &ctx, &mut cache, i_dummy, "dec.emb_f16", cfg.vocab_size, cfg.dec_dim, WeightFmt::F16,
+            || st.read_f32("transf_decoder._decoder.embedding.token_embedding.weight"),
+        )?;
+        let i_embed_f16 = emb_f16_w.ci;
+        let lm_head = if dec_mode == WeightFmt::F16 {
+            emb_f16_w
+        } else {
+            upload_asr_mat_cached(
+                &mut keep, &ctx, &mut cache, i_dummy, "dec.lm_head", cfg.vocab_size, cfg.dec_dim, dec_mode,
+                || st.read_f32("transf_decoder._decoder.embedding.token_embedding.weight"),
+            )?
         };
+        cache.finish();
 
         // 4. Scratch buffers (F16 subsampler + lifetime aliasing)
         let t1_max = (MAX_MEL_FRAMES + 1) / 2;
