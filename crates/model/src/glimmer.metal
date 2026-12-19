@@ -716,4 +716,302 @@ kernel void main0(device float4 *gate [[buffer(0)]], device const float4 *up [[b
                   uint i [[thread_position_in_grid]]) {
     if (i < p.k*f.n/4) { float4 a=gate[i]; gate[i]=a*up[i]/(1.f+exp(-a)); }
 }
+#elif OP == 15
+// GQA-4 Split-KV FlashDecoding Pass 1 (n==1, f.flags==0, p.scale==0, (p.k/p.m) % 4 == 0).
+// Grid: (p.k / 4, SPLITS=8). Each TG shares one KV load across 4 Q heads.
+kernel void main0(device const float4 *q [[buffer(0)]],
+#if KV_Q8
+                  device const uint *cache [[buffer(1)]],
+#else
+                  device const half4 *cache [[buffer(1)]],
+#endif
+                  device float4 *p_out [[buffer(2)]], device float2 *p_stats [[buffer(3)]],
+                  constant Frame &f [[buffer(4)]], constant Params &p [[buffer(5)]],
+                  uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint i [[thread_index_in_simdgroup]]) {
+    constexpr uint SPLITS = 8u;
+    uint split = g.y, h0 = g.x * 4u, kvh = h0 / (p.k / p.m);
+    uint pos = f.pos;
+    uint begin = (p.window && pos + 1u > p.window) ? (pos + 1u - p.window) : 0u;
+    uint end = pos;
+    float rsq = rsqrt(128.f);
+    float4 qv[4], acc[4];
+    float hi[4], sum[4];
+    #pragma unroll
+    for (uint hl = 0; hl < 4u; ++hl) {
+        qv[hl] = q[(h0 + hl) * 32u + i] * rsq;
+        acc[hl] = float4(0.f);
+        hi[hl] = -1e30f;
+        sum[hl] = 0.f;
+    }
+    for (uint j = begin + split * 8u + sg; j <= end; j += SPLITS * 8u) {
+#if KV_Q8
+        uint slot = ((j % p.ring) * p.m + kvh) * 68u;
+        uint blk = i >> 3u;
+        float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+        float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+        float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+        float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#else
+        uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
+        float4 kk = float4(cache[slot]);
+        float4 vv = float4(cache[slot + 32u]);
+#endif
+        #pragma unroll
+        for (uint hl = 0; hl < 4u; ++hl) {
+            float score = simd_sum(dot(qv[hl], kk));
+            float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
+            acc[hl] = acc[hl] * old + vv * a;
+            sum[hl] = sum[hl] * old + a;
+            hi[hl] = next;
+        }
+    }
+    threadgroup float4 partial[256];
+    threadgroup float2 stats[8];
+    for (uint hl = 0; hl < 4u; ++hl) {
+        partial[sg * 32u + i] = acc[hl];
+        if (!i) stats[sg] = float2(hi[hl], sum[hl]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!sg) {
+            float hm = simd_max(i < 8u ? stats[i].x : -1e30f);
+            float s = 0.f;
+            float4 ac = float4(0.f);
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                if (stats[j].y > 0.f) {
+                    float a = exp(stats[j].x - hm);
+                    s += stats[j].y * a;
+                    ac += partial[j * 32u + i] * a;
+                }
+            }
+            uint dst_h = split * p.k + h0 + hl;
+            p_out[dst_h * 32u + i] = ac;
+            if (!i) p_stats[dst_h] = float2(hm, s);
+        }
+        if (hl < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#elif OP == 16
+// GQA-4 Split-KV FlashDecoding Pass 2: combine 8 splits and apply sigmoid output gate.
+kernel void main0(device const float4 *p_out [[buffer(0)]], device const float2 *p_stats [[buffer(1)]],
+                  device const float4 *gate [[buffer(2)]], device float4 *out [[buffer(3)]],
+                  constant Frame &f [[buffer(4)]], constant Params &p [[buffer(5)]],
+                  uint h [[threadgroup_position_in_grid]], uint i [[thread_index_in_simdgroup]]) {
+    constexpr uint SPLITS = 8u;
+    float hi = -1e30f;
+    float2 st[SPLITS];
+    #pragma unroll
+    for (uint s = 0; s < SPLITS; ++s) {
+        st[s] = p_stats[s * p.k + h];
+        if (st[s].y > 0.f) hi = max(hi, st[s].x);
+    }
+    float sum = 0.f;
+    float4 acc = float4(0.f);
+    #pragma unroll
+    for (uint s = 0; s < SPLITS; ++s) {
+        if (st[s].y > 0.f) {
+            float a = exp(st[s].x - hi);
+            sum += st[s].y * a;
+            acc += p_out[(s * p.k + h) * 32u + i] * a;
+        }
+    }
+    uint idx = h * 32u + i;
+    out[idx] = acc / sum / (1.f + exp(-gate[idx]));
+}
+#elif OP == 17
+// GQA-4 single-token multi-head attention (verify N=2..31 and segmented f.flags==1).
+// Grid: (p.k / 4, f.n). Shares every K/V read across 4 Q heads (4x less KV traffic).
+kernel void main0(device const float4 *q [[buffer(0)]],
+#if KV_Q8
+                  device const uint *cache [[buffer(1)]],
+#else
+                  device const half4 *cache [[buffer(1)]],
+#endif
+                  device const float4 *gate [[buffer(2)]], device float4 *out [[buffer(3)]],
+                  constant Frame &f [[buffer(4)]], constant Params &p [[buffer(5)]],
+                  uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint i [[thread_index_in_simdgroup]]) {
+    if (g.y >= f.n) return;
+    constant uint *f_ext = reinterpret_cast<constant uint *>(&f);
+    uint pos = f.flags ? f_ext[8u + g.y] : (f.pos + g.y);
+    uint seg0 = f.flags ? f_ext[264u + g.y] : 0u;
+    uint h0 = g.x * 4u, kvh = h0 / (p.k / p.m);
+    uint begin = (p.window && pos + 1u > p.window) ? (pos + 1u - p.window) : 0u;
+    float rsq = rsqrt(128.f);
+    float4 qv[4], acc[4];
+    float hi[4], sum[4];
+    #pragma unroll
+    for (uint hl = 0; hl < 4u; ++hl) {
+        qv[hl] = q[(g.y * p.k + h0 + hl) * 32u + i] * rsq;
+        acc[hl] = float4(0.f);
+        hi[hl] = -1e30f;
+        sum[hl] = 0.f;
+    }
+    for (uint j = begin + sg; j <= pos; j += 8u) {
+        uint phys = (!f.flags || j < f.pos) ? j : (f.pos + seg0 + (j - f.pos));
+#if KV_Q8
+        uint slot = ((phys % p.ring) * p.m + kvh) * 68u;
+        uint blk = i >> 3u;
+        float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+        float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+        float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+        float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#else
+        uint slot = ((phys % p.ring) * p.m + kvh) * 64u + i;
+        float4 kk = float4(cache[slot]);
+        float4 vv = float4(cache[slot + 32u]);
+#endif
+        #pragma unroll
+        for (uint hl = 0; hl < 4u; ++hl) {
+            float score = simd_sum(dot(qv[hl], kk));
+            float next = max(score, hi[hl]), old = exp(hi[hl] - next), a = exp(score - next);
+            acc[hl] = acc[hl] * old + vv * a;
+            sum[hl] = sum[hl] * old + a;
+            hi[hl] = next;
+        }
+    }
+    threadgroup float4 partial[256];
+    threadgroup float2 stats[8];
+    for (uint hl = 0; hl < 4u; ++hl) {
+        partial[sg * 32u + i] = acc[hl];
+        if (!i) stats[sg] = float2(hi[hl], sum[hl]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!sg) {
+            float hm = simd_max(i < 8u ? stats[i].x : -1e30f);
+            float s = 0.f;
+            float4 ac = float4(0.f);
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                if (stats[j].y > 0.f) {
+                    float a = exp(stats[j].x - hm);
+                    s += stats[j].y * a;
+                    ac += partial[j * 32u + i] * a;
+                }
+            }
+            uint idx = (g.y * p.k + h0 + hl) * 32u + i;
+            out[idx] = ac / s / (1.f + exp(-gate[idx]));
+        }
+        if (hl < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+#elif OP == 18
+// GQA-4 x Q-Tile-2 8-SG FlashAttention (n >= 16, f.flags==0, p.scale==0, (p.k/p.m) % 4 == 0).
+// Grid: (p.k / 4, ceil(f.n / 2)). Exact j = begin0 + sg; j += 8 reduction tree (matches OP 3/17),
+// zero K-loop barriers, zero KV SLM, 8x less KV DRAM traffic.
+kernel void main0(device const float4 *q [[buffer(0)]],
+#if KV_Q8
+                  device const uint *cache [[buffer(1)]],
+#else
+                  device const half4 *cache [[buffer(1)]],
+#endif
+                  device const float4 *gate [[buffer(2)]], device float4 *out [[buffer(3)]],
+                  constant Frame &f [[buffer(4)]], constant Params &p [[buffer(5)]],
+                  uint2 g [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+                  uint i [[thread_index_in_simdgroup]]) {
+    uint t0 = g.y * 2u;
+    if (t0 >= f.n) return;
+    bool has1 = (t0 + 1u) < f.n;
+    uint h0 = g.x * 4u, kvh = h0 / (p.k / p.m);
+    uint pos0 = f.pos + t0;
+    uint pos1 = pos0 + 1u;
+    uint begin0 = (p.window && pos0 + 1u > p.window) ? (pos0 + 1u - p.window) : 0u;
+    uint begin1 = (p.window && pos1 + 1u > p.window) ? (pos1 + 1u - p.window) : 0u;
+    uint end = has1 ? pos1 : pos0;
+    float rsq = rsqrt(128.f);
+    float4 q0[4], q1[4], a0[4], a1[4];
+    float h0m[4], s0[4], h1m[4], s1[4];
+    #pragma unroll
+    for (uint hl = 0; hl < 4u; ++hl) {
+        q0[hl] = q[(t0 * p.k + h0 + hl) * 32u + i] * rsq;
+        q1[hl] = has1 ? q[((t0 + 1u) * p.k + h0 + hl) * 32u + i] * rsq : float4(0.f);
+        a0[hl] = float4(0.f);
+        a1[hl] = float4(0.f);
+        h0m[hl] = -1e30f;
+        s0[hl] = 0.f;
+        h1m[hl] = -1e30f;
+        s1[hl] = 0.f;
+    }
+    for (uint j = begin0 + sg; j <= end; j += 8u) {
+#if KV_Q8
+        uint slot = ((j % p.ring) * p.m + kvh) * 68u;
+        uint blk = i >> 3u;
+        float kd = float(reinterpret_cast<device const half *>(cache + slot + 32u)[blk]);
+        float vd = float(reinterpret_cast<device const half *>(cache + slot + 66u)[blk]);
+        float4 kk = float4(as_type<char4>(cache[slot + i])) * kd;
+        float4 vv = float4(as_type<char4>(cache[slot + 34u + i])) * vd;
+#else
+        uint slot = ((j % p.ring) * p.m + kvh) * 64u + i;
+        float4 kk = float4(cache[slot]);
+        float4 vv = float4(cache[slot + 32u]);
+#endif
+        if (j <= pos0) {
+            #pragma unroll
+            for (uint hl = 0; hl < 4u; ++hl) {
+                float score = simd_sum(dot(q0[hl], kk));
+                float next = max(score, h0m[hl]), old = exp(h0m[hl] - next), a = exp(score - next);
+                a0[hl] = a0[hl] * old + vv * a;
+                s0[hl] = s0[hl] * old + a;
+                h0m[hl] = next;
+            }
+        }
+        if (has1 && j >= begin1) {
+            #pragma unroll
+            for (uint hl = 0; hl < 4u; ++hl) {
+                float score = simd_sum(dot(q1[hl], kk));
+                float next = max(score, h1m[hl]), old = exp(h1m[hl] - next), a = exp(score - next);
+                a1[hl] = a1[hl] * old + vv * a;
+                s1[hl] = s1[hl] * old + a;
+                h1m[hl] = next;
+            }
+        }
+    }
+    threadgroup float4 partial[256];
+    threadgroup float2 stats[8];
+    for (uint hl = 0; hl < 4u; ++hl) {
+        partial[sg * 32u + i] = a0[hl];
+        if (!i) stats[sg] = float2(h0m[hl], s0[hl]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (!sg) {
+            float hm = simd_max(i < 8u ? stats[i].x : -1e30f);
+            float s = 0.f;
+            float4 ac = float4(0.f);
+            #pragma unroll
+            for (uint j = 0; j < 8u; ++j) {
+                if (stats[j].y > 0.f) {
+                    float a = exp(stats[j].x - hm);
+                    s += stats[j].y * a;
+                    ac += partial[j * 32u + i] * a;
+                }
+            }
+            uint idx = (t0 * p.k + h0 + hl) * 32u + i;
+            out[idx] = ac / s / (1.f + exp(-gate[idx]));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (has1) {
+        for (uint hl = 0; hl < 4u; ++hl) {
+            partial[sg * 32u + i] = a1[hl];
+            if (!i) stats[sg] = float2(h1m[hl], s1[hl]);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (!sg) {
+                float hm = simd_max(i < 8u ? stats[i].x : -1e30f);
+                float s = 0.f;
+                float4 ac = float4(0.f);
+                uint rot = begin1 - begin0;
+                #pragma unroll
+                for (uint j = 0; j < 8u; ++j) {
+                    uint sj = (j + rot) & 7u;
+                    if (stats[sj].y > 0.f) {
+                        float a = exp(stats[sj].x - hm);
+                        s += stats[sj].y * a;
+                        ac += partial[sj * 32u + i] * a;
+                    }
+                }
+                uint idx = ((t0 + 1u) * p.k + h0 + hl) * 32u + i;
+                out[idx] = ac / s / (1.f + exp(-gate[idx]));
+            }
+            if (hl < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
 #endif

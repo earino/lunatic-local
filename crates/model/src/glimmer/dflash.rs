@@ -327,6 +327,7 @@ fn shortlist_matches_stable_sort() -> Result<()> {
     let step = Step {
         pipe: pipeline(&gpu, 13, 0, &[&logits, &out, &frame])?,
         tiled: None,
+        attn_fast: None,
         params: [V, 0, 0, 0, 0, 0, 0, 0],
         op: 13,
         barrier: true,
@@ -937,6 +938,97 @@ impl Glimmer {
                 break;
             }
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl Draft {
+    pub(super) fn profile_propose(
+        &self,
+        gpu: &Gpu,
+        buffers: &[Buf],
+        hidden: usize,
+        emb: usize,
+        emb_type: quant::Canonical,
+        mapping: &[u8],
+        pos: u32,
+        n: usize,
+    ) -> Result<()> {
+        let mut block = vec![MASK; n];
+        block[0] = 100;
+        let mut inputs = vec![0f32; hidden * n];
+        let bytes = hidden / emb_type.block_elems() as usize * emb_type.block_bytes() as usize;
+        for (&id, row) in block.iter().take(2).zip(inputs.chunks_exact_mut(hidden)) {
+            let start = emb + id as usize * bytes;
+            quant::dequant_row(emb_type, &mapping[start..start + bytes], row);
+        }
+        for i in 2..n {
+            inputs.copy_within(hidden..2 * hidden, i * hidden);
+        }
+        gpu.write_buf(&buffers[0], bytemuck::cast_slice(&[pos, n as u32, 0, 0]))?;
+        gpu.write_buf(&buffers[1], bytemuck::cast_slice(&inputs))?;
+        let bench = |name: &str, items: &[Item<'_>]| -> Result<f64> {
+            let rec = gpu.record_items(items)?;
+            for _ in 0..2 {
+                gpu.submit_recorded(&rec)?;
+            }
+            let mut ts = [0f64; 7];
+            for t in &mut ts {
+                let t0 = Instant::now();
+                gpu.submit_recorded(&rec)?;
+                *t = t0.elapsed().as_secs_f64() * 1e3;
+            }
+            ts.sort_by(f64::total_cmp);
+            eprintln!("  draft N={n:2} {name:<18}: {:7.3} ms", ts[3]);
+            Ok(ts[3])
+        };
+        let l_items: Vec<_> = self.layers.iter().flatten().map(|s| s.item(n as u32)).collect();
+        let o_items: Vec<_> = self.output.iter().map(|s| s.item(n as u32)).collect();
+        let h_items = [self.propose_head.item(n as u32)];
+        let s_items = [self.shortlist.item(n as u32)];
+        let all: Vec<_> = self
+            .layers
+            .iter()
+            .flatten()
+            .chain(&self.output)
+            .chain(std::iter::once(&self.propose_head))
+            .chain(std::iter::once(&self.shortlist))
+            .map(|s| s.item(n as u32))
+            .collect();
+        let t_l = bench("5_layers", &l_items)?;
+        let t_o = bench("out_norm+sel_h", &o_items)?;
+        let t_h = bench("propose_head_202k", &h_items)?;
+        let t_s = bench("shortlist_op13", &s_items)?;
+        let t_all = bench("FULL_GPU", &all)?;
+        let mut gates = vec![0f32; n * RANK];
+        let mut pairs = vec![[0f32; 2]; (n - 1) * PAIRS_PER_ROW];
+        let mut rts = [0f64; 7];
+        for t in &mut rts {
+            let t0 = Instant::now();
+            gpu.read_buf(&buffers[self.gate], bytemuck::cast_slice_mut(&mut gates))?;
+            gpu.read_buf(&buffers[self.pairs], bytemuck::cast_slice_mut(&mut pairs))?;
+            *t = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        rts.sort_by(f64::total_cmp);
+        let mut cts = [0f64; 7];
+        for t in &mut cts {
+            let t0 = Instant::now();
+            let mut prev = block[0];
+            for (i, row) in (1..n).zip(pairs.chunks_exact(PAIRS_PER_ROW)) {
+                prev = self.select(prev, &gates[i * RANK..][..RANK], row);
+            }
+            std::hint::black_box(prev);
+            *t = t0.elapsed().as_secs_f64() * 1e3;
+        }
+        cts.sort_by(f64::total_cmp);
+        eprintln!(
+            "  draft N={n:2} readback={:.3}ms cpu_select={:.3}ms sum_parts={:.3}ms full_gpu={:.3}ms",
+            rts[3],
+            cts[3],
+            t_l + t_o + t_h + t_s,
+            t_all
+        );
         Ok(())
     }
 }

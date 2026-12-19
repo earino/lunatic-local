@@ -103,9 +103,17 @@ fn device_for(g: &Gguf, ctx: u32, draft_bytes: u64) -> Result<Gpu> {
 #[cfg(test)]
 mod tests;
 
+struct AttnFast {
+    split1: Pipe,
+    split2: Pipe,
+    gqa4: Pipe,
+    tiled_q: Option<Pipe>,
+}
+
 struct Step {
     pipe: Pipe,
     tiled: Option<[Pipe; 4]>,
+    attn_fast: Option<AttnFast>,
     params: [u32; 8],
     op: u32,
     barrier: bool,
@@ -120,6 +128,67 @@ fn glimmer_use_mpp(gpu: &Gpu) -> i32 {
 }
 
 impl Step {
+    fn push_items<'a>(
+        &'a self,
+        n: u32,
+        forced_tiled: Option<usize>,
+        segmented: bool,
+        use_split_kv: bool,
+        out: &mut Vec<Item<'a>>,
+    ) {
+        if let Some(a) = &self.attn_fast {
+            let [heads, ..] = self.params;
+            let groups = heads / 4;
+            if n == 1 && !segmented {
+                if use_split_kv {
+                    out.push(Item::Dispatch2(
+                        &a.split1,
+                        bytemuck::cast_slice(&self.params),
+                        groups,
+                        8,
+                        true,
+                    ));
+                    out.push(Item::Dispatch2(
+                        &a.split2,
+                        bytemuck::cast_slice(&self.params),
+                        heads,
+                        1,
+                        self.barrier,
+                    ));
+                    return;
+                }
+            } else if n >= 16 && !segmented {
+                if let Some(tiled_q) = &a.tiled_q {
+                    out.push(Item::Dispatch2(
+                        tiled_q,
+                        bytemuck::cast_slice(&self.params),
+                        groups,
+                        n.div_ceil(2),
+                        self.barrier,
+                    ));
+                } else {
+                    out.push(Item::Dispatch2(
+                        &a.gqa4,
+                        bytemuck::cast_slice(&self.params),
+                        groups,
+                        n,
+                        self.barrier,
+                    ));
+                }
+                return;
+            } else {
+                out.push(Item::Dispatch2(
+                    &a.gqa4,
+                    bytemuck::cast_slice(&self.params),
+                    groups,
+                    n,
+                    self.barrier,
+                ));
+                return;
+            }
+        }
+        out.push(self.item_tiled(n, forced_tiled));
+    }
     fn item(&self, n: u32) -> Item<'_> {
         self.item_tiled(n, None)
     }
@@ -256,6 +325,10 @@ fn pipeline_with_kv(gpu: &Gpu, op: u32, ty: u32, bufs: &[&Buf], kv_q8: bool) -> 
         32,
         32,
         256,
+        256,
+        32,
+        256,
+        256,
     ][op as usize];
     let compile = |mpp_req: i32| -> Result<Pipe> {
         let src = format!(
@@ -359,6 +432,59 @@ impl Plan<'_> {
     ) -> Result<()> {
         self.add_inner(op, ids, params, barrier, kv_q8, false)
     }
+    fn add_attn(
+        &mut self,
+        q: usize,
+        cache: usize,
+        gate: usize,
+        out: usize,
+        kv_split: Option<(usize, usize)>,
+        params: [u32; 8],
+        barrier: bool,
+        kv_q8: bool,
+    ) -> Result<()> {
+        let ids = [q, cache, gate, out];
+        let mut refs: Vec<_> = ids.iter().map(|&i| &self.buffers[i]).collect();
+        refs.push(&self.buffers[0]);
+        let pipe = pipeline_with_kv(self.gpu, 3, 0, &refs, kv_q8)?;
+        let attn_fast = if let Some((p_out, p_stats)) = kv_split {
+            let s1_refs = [
+                &self.buffers[q],
+                &self.buffers[cache],
+                &self.buffers[p_out],
+                &self.buffers[p_stats],
+                &self.buffers[0],
+            ];
+            let s2_refs = [
+                &self.buffers[p_out],
+                &self.buffers[p_stats],
+                &self.buffers[gate],
+                &self.buffers[out],
+                &self.buffers[0],
+            ];
+            Some(AttnFast {
+                split1: pipeline_with_kv(self.gpu, 15, 0, &s1_refs, kv_q8)?,
+                split2: pipeline_with_kv(self.gpu, 16, 0, &s2_refs, false)?,
+                gqa4: pipeline_with_kv(self.gpu, 17, 0, &refs, kv_q8)?,
+                tiled_q: if !kv_q8 {
+                    Some(pipeline_with_kv(self.gpu, 18, 0, &refs, false)?)
+                } else {
+                    None
+                },
+            })
+        } else {
+            None
+        };
+        self.steps.push(Step {
+            pipe,
+            tiled: None,
+            attn_fast,
+            params,
+            op: 3,
+            barrier,
+        });
+        Ok(())
+    }
     fn add_inner(
         &mut self,
         op: u32,
@@ -387,6 +513,7 @@ impl Plan<'_> {
         self.steps.push(Step {
             pipe,
             tiled,
+            attn_fast: None,
             params,
             op,
             barrier,
@@ -496,6 +623,8 @@ fn check_tensor(g: &Gguf, name: &str, shape: &[u64]) -> Result<(usize, u32)> {
 
 pub struct Glimmer {
     decode: Vec<RecordedCmd>,
+    decode_long: Option<RecordedCmd>,
+    decode_greedy: Option<(RecordedCmd, RecordedCmd, Buf)>,
     prefill_chunk: Option<RecordedCmd>,
     verify_cmds: Option<[RecordedCmd; 4]>,
     submission_steps: usize,
@@ -648,6 +777,13 @@ impl Glimmer {
         let v = p.alloc(kd * chunk)?;
         let gate = p.alloc(qd * chunk)?;
         let att = p.alloc(qd * chunk)?;
+        let kv_split = if !streaming && (heads / kv) % 4 == 0 {
+            let p_out = p.alloc(8 * qd)?;
+            let p_stats = p.alloc(8 * heads * 2)?;
+            Some((p_out, p_stats))
+        } else {
+            None
+        };
         let a = p.alloc(ff * chunk)?;
         let b = p.alloc(ff * chunk)?;
         let rope_inv = p.inv_freq(theta)?;
@@ -682,7 +818,7 @@ impl Glimmer {
             let (qw, _) = p.weight(&name("attn_q_norm"), &[128])?;
             let (kw, _) = p.weight(&name("attn_k_norm"), &[128])?;
             p.add_kv(2, &[q, k, v, qw, kw, cache, rope_inv], params, true, kv_q8)?;
-            p.add_kv(3, &[q, cache, gate, att], params, true, kv_q8)?;
+            p.add_attn(q, cache, gate, att, kv_split, params, true, kv_q8)?;
             p.linear(&name("attn_output"), att, proj, qd, h, true)?;
             p.fused_norm(
                 proj,
@@ -770,16 +906,34 @@ impl Glimmer {
             .steps
             .chunks(submission_steps)
             .map(|batch| {
-                let mut items: Vec<_> = batch.iter().map(|s| s.item(1)).collect();
+                let mut items = Vec::with_capacity(batch.len() + 64);
+                for s in batch {
+                    s.push_items(1, None, false, false, &mut items);
+                }
                 if let Some(d) = draft.as_ref().filter(|_| resident) {
                     items.extend(d.tail(VerifyMode::None).map(|s| s.item(1)));
                 }
                 gpu.record_items(&items)
             })
             .collect::<Result<Vec<_>>>()?;
+        let decode_long = if resident {
+            let mut items = Vec::with_capacity(p.steps.len() + 64);
+            for s in &p.steps {
+                s.push_items(1, None, false, true, &mut items);
+            }
+            if let Some(d) = draft.as_ref() {
+                items.extend(d.tail(VerifyMode::None).map(|s| s.item(1)));
+            }
+            Some(gpu.record_items(&items)?)
+        } else {
+            None
+        };
         let prefill_chunk = if resident {
             let end = p.steps.len() - 1;
-            let mut items: Vec<_> = p.steps[..end].iter().map(|s| s.item(chunk)).collect();
+            let mut items = Vec::with_capacity(end + 64);
+            for s in &p.steps[..end] {
+                s.push_items(chunk, None, false, false, &mut items);
+            }
             if let Some(d) = draft.as_ref() {
                 items.extend(d.encode_iter().map(|s| s.item(chunk)));
             }
@@ -792,7 +946,10 @@ impl Glimmer {
                 d.record_propose(gpu)?;
                 let rec = |n: u32, mode: VerifyMode| -> Result<RecordedCmd> {
                     let end = p.steps.len() - 1;
-                    let mut items: Vec<_> = p.steps[..end].iter().map(|s| s.item(n)).collect();
+                    let mut items = Vec::with_capacity(end + 64);
+                    for s in &p.steps[..end] {
+                        s.push_items(n, None, false, false, &mut items);
+                    }
                     items.extend(d.tail(mode).map(|s| s.item(n)));
                     gpu.record_items(&items)
                 };
@@ -808,9 +965,33 @@ impl Glimmer {
         } else {
             None
         };
+        let decode_greedy = if resident && draft.is_none() && vocab % 4 == 0 {
+            let winner = gpu.alloc(4)?;
+            let op11 = pipeline(gpu, 11, 0, &[&p.buffers[logits], &winner, &p.buffers[0]])?;
+            let op11_params = [vocab, 0, 0, 0, 0, 0, 1.0f32.to_bits(), 0.0f32.to_bits()];
+            let rec_g = |split_kv: bool| -> Result<RecordedCmd> {
+                let mut items = Vec::with_capacity(p.steps.len() + 65);
+                for s in &p.steps {
+                    s.push_items(1, None, false, split_kv, &mut items);
+                }
+                items.push(Item::Dispatch2(
+                    &op11,
+                    bytemuck::cast_slice(&op11_params),
+                    1,
+                    1,
+                    true,
+                ));
+                gpu.record_items(&items)
+            };
+            Some((rec_g(false)?, rec_g(true)?, winner))
+        } else {
+            None
+        };
         Ok(Self {
             draft,
             decode,
+            decode_long,
+            decode_greedy,
             prefill_chunk,
             verify_cmds,
             submission_steps,
@@ -857,6 +1038,26 @@ impl Glimmer {
     fn run(&mut self, gpu: &Gpu, ids: &[u32], head: bool) -> Result<()> {
         self.run_inner(gpu, ids, head, VerifyMode::None)
     }
+    fn run_greedy_step(&mut self, gpu: &Gpu, token: u32) -> Result<u32> {
+        let pos = self.history.len();
+        ensure!(pos + 1 <= self.ctx, "Glimmer context exceeded");
+        let inputs = self.embed_tokens(&[token])?;
+        let (short_cmd, long_cmd, winner) = self.decode_greedy.as_ref().unwrap();
+        gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&[pos as u32, 1u32, 0, 0]))?;
+        gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
+        let cmd = if pos >= 256 { long_cmd } else { short_cmd };
+        if let Err(err) = gpu.submit_recorded(cmd) {
+            self.reset();
+            return Err(err);
+        }
+        self.history.push(token);
+        self.oldest = self
+            .oldest
+            .max(self.history.len().saturating_sub((WINDOW + self.chunk) as usize));
+        let mut out = [0u32; 1];
+        gpu.read_buf(winner, bytemuck::cast_slice_mut(&mut out))?;
+        Ok(out[0])
+    }
     fn run_inner(&mut self, gpu: &Gpu, ids: &[u32], head: bool, verify: VerifyMode) -> Result<()> {
         let pos = self.history.len();
         ensure!(
@@ -872,6 +1073,9 @@ impl Glimmer {
         let result = if n == 1 && head && !is_verify {
             if self.decode.len() > 1 {
                 gpu.submit_streaming(&self.decode)
+            } else if pos >= 256 {
+                let cmd = self.decode_long.as_ref().unwrap_or(&self.decode[0]);
+                gpu.submit_recorded(cmd).map(|_| ())
             } else {
                 gpu.submit_recorded(&self.decode[0]).map(|_| ())
             }
@@ -887,7 +1091,10 @@ impl Glimmer {
             self.steps[..end]
                 .chunks(self.submission_steps)
                 .try_for_each(|batch| {
-                    let mut items = batch.iter().map(|s| s.item(n)).collect::<Vec<_>>();
+                    let mut items = Vec::with_capacity(batch.len() + 64);
+                    for s in batch {
+                        s.push_items(n, None, false, pos >= 256, &mut items);
+                    }
                     if let Some(d) = self.draft.as_ref().filter(|_| resident) {
                         items.extend(d.tail(verify).map(|s| s.item(n)));
                     }
@@ -1106,10 +1313,10 @@ impl Glimmer {
                     gpu.write_buf(&self.buffers[0], bytemuck::cast_slice(&frame))?;
                     gpu.write_buf(&self.buffers[1], bytemuck::cast_slice(&inputs))?;
                     let (batch_pipe, batch_buf) = self.batch_head.as_ref().unwrap();
-                    let mut items: Vec<_> = self.steps[..trunk_end]
-                        .iter()
-                        .map(|s| s.item_tiled(sub_n, Some(batch_tiled)))
-                        .collect();
+                    let mut items = Vec::with_capacity(trunk_end + 1);
+                    for s in &self.steps[..trunk_end] {
+                        s.push_items(sub_n, Some(batch_tiled), true, false, &mut items);
+                    }
                     items.push(Item::Dispatch2(
                         batch_pipe,
                         bytemuck::cast_slice(&self.head_params),
@@ -1212,6 +1419,17 @@ impl Glimmer {
                 sample::argmax(&self.logits)
             };
             if !sink(token) || i + 1 == count {
+                break;
+            }
+            if sampling.is_none() && self.decode_greedy.is_some() {
+                let mut cur = token;
+                for j in (i + 1)..count {
+                    let next = self.run_greedy_step(gpu, cur)?;
+                    if !sink(next) || j + 1 == count {
+                        break;
+                    }
+                    cur = next;
+                }
                 break;
             }
             self.run(gpu, &[token], true)?;

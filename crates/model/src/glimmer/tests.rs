@@ -132,18 +132,14 @@ fn check_projection(gpu: &Gpu, ty: u32) -> Result<()> {
             gpu.write_buf(&out, bytemuck::cast_slice(&vec![f32::NAN; m]))?;
         }
         let frame = upload(&gpu, &[0u32, n, 0, 0])?;
-        let p = pipeline(
-            &gpu,
-            match tile {
-                64 => 6,
-                8 => 12,
-                16 => 10,
-                32 => 5,
-                _ => 0,
-            },
-            ty,
-            &[&weights, &x, &out, &frame],
-        )?;
+        let op = match tile {
+            64 => 6,
+            8 => 12,
+            16 => 10,
+            32 => 5,
+            _ => 0,
+        };
+        let p = pipeline(&gpu, op, ty, &[&weights, &x, &out, &frame])?;
         let params = [
             k as u32,
             rows as u32,
@@ -212,6 +208,7 @@ fn q4_k_projection_bench() -> Result<()> {
         let step = Step {
             pipe: make(0)?,
             tiled: Some([make(12)?, make(10)?, make(5)?, make(6)?]),
+            attn_fast: None,
             params: [k, m, 0, 12, 0, 0, 0, 0],
             op: 0,
             barrier: true,
@@ -515,6 +512,149 @@ fn causal_gqa_q8_wrap_and_parity() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn attn_fast_gqa4_split_and_tiled_parity() -> Result<()> {
+    let Some(gpu) = hardware_gpu(Gpu::new())? else {
+        return Ok(());
+    };
+    let (heads, kv, ring, window, prefix_len, max_n) = (32usize, 2usize, 80usize, 32usize, 90usize, 40usize);
+    let groups = (heads / 4) as u32;
+    let total_toks = prefix_len + max_n;
+    let mut k_in = vec![0f32; total_toks * kv * 128];
+    let mut v_in = vec![0f32; total_toks * kv * 128];
+    let mut q_in = vec![0f32; max_n * heads * 128];
+    let mut gate_in = vec![0f32; max_n * heads * 128];
+    for t in 0..total_toks {
+        for h in 0..kv {
+            for d in 0..128 {
+                k_in[(t * kv + h) * 128 + d] = ((t * 17 + h * 31 + d) as f32 * 0.13).sin() * 2.0;
+                v_in[(t * kv + h) * 128 + d] = ((t * 23 + h * 11 + d) as f32 * 0.19).cos() * 1.5;
+            }
+        }
+    }
+    for t in 0..max_n {
+        for h in 0..heads {
+            for d in 0..128 {
+                q_in[(t * heads + h) * 128 + d] = ((t * 7 + h * 5 + d) as f32 * 0.11).sin();
+                gate_in[(t * heads + h) * 128 + d] = ((t * 3 + h + d) as f32 * 0.05).cos();
+            }
+        }
+    }
+    let ones_w = upload(&gpu, &vec![1f32; 128])?;
+    let inv_freq = upload(
+        &gpu,
+        &(0..32)
+            .flat_map(|i| [10000f32.powf(-(2 * i) as f32 / 64.), 10000f32.powf(-(2 * i + 1) as f32 / 64.)])
+            .collect::<Vec<_>>(),
+    )?;
+    let gate = upload(&gpu, &gate_in)?;
+    let params = [heads as u32, kv as u32, ring as u32, window as u32, 1e-6f32.to_bits(), 0, 0, 0];
+    let mut frame_data = vec![0u32; FRAME_WORDS as usize];
+    for kv_q8 in [false, true] {
+        let frame = gpu.alloc(FRAME_WORDS as u64 * 4)?;
+        let q = gpu.alloc((max_n * heads * 128 * 4) as u64)?;
+        let k = gpu.alloc((max_n * kv * 128 * 4) as u64)?;
+        let v = gpu.alloc((max_n * kv * 128 * 4) as u64)?;
+        let cache = gpu.alloc((ring * kv * if kv_q8 { 68 } else { 128 } * 4) as u64)?;
+        let out_ref = gpu.alloc((max_n * heads * 128 * 4) as u64)?;
+        let out_fast = gpu.alloc((max_n * heads * 128 * 4) as u64)?;
+        let p_out = gpu.alloc((8 * heads * 128 * 4) as u64)?;
+        let p_stats = gpu.alloc((8 * heads * 8) as u64)?;
+        let p2 = pipeline_with_kv(&gpu, 2, 0, &[&q, &k, &v, &ones_w, &ones_w, &cache, &inv_freq, &frame], kv_q8)?;
+        let p3 = pipeline_with_kv(&gpu, 3, 0, &[&q, &cache, &gate, &out_ref, &frame], kv_q8)?;
+        let p15 = pipeline_with_kv(&gpu, 15, 0, &[&q, &cache, &p_out, &p_stats, &frame], kv_q8)?;
+        let p16 = pipeline_with_kv(&gpu, 16, 0, &[&p_out, &p_stats, &gate, &out_fast, &frame], false)?;
+        let p17 = pipeline_with_kv(&gpu, 17, 0, &[&q, &cache, &gate, &out_fast, &frame], kv_q8)?;
+        let p18 = pipeline_with_kv(&gpu, 18, 0, &[&q, &cache, &gate, &out_fast, &frame], kv_q8)?;
+
+        // Write prefix 0..90 so cache wraps past ring=80.
+        let mut pos = 0usize;
+        while pos < prefix_len {
+            let chunk = (prefix_len - pos).min(max_n);
+            frame_data.fill(0);
+            frame_data[0] = pos as u32;
+            frame_data[1] = chunk as u32;
+            gpu.write_buf(&frame, bytemuck::cast_slice(&frame_data))?;
+            gpu.write_buf(&q, bytemuck::cast_slice(&q_in[..chunk * heads * 128]))?;
+            gpu.write_buf(&k, bytemuck::cast_slice(&k_in[pos * kv * 128..(pos + chunk) * kv * 128]))?;
+            gpu.write_buf(&v, bytemuck::cast_slice(&v_in[pos * kv * 128..(pos + chunk) * kv * 128]))?;
+            gpu.run_items(
+                &[Item::Dispatch2(&p2, bytemuck::cast_slice(&params), (heads + kv) as u32, chunk as u32, true)],
+                1,
+            )?;
+            pos += chunk;
+        }
+
+        let mut check_case = |label: &str, n: usize, seg: bool, fast_items: Vec<Item<'_>>| -> Result<()> {
+            frame_data.fill(0);
+            frame_data[0] = prefix_len as u32;
+            frame_data[1] = n as u32;
+            if seg {
+                frame_data[2] = 1;
+                frame_data[3] = 2;
+                for i in 0..n {
+                    let s0 = if i < 4 { 0 } else { 4 };
+                    frame_data[8 + i] = (prefix_len + (i % 4)) as u32;
+                    frame_data[8 + MAX_CHUNK as usize + i] = s0;
+                }
+            }
+            gpu.write_buf(&frame, bytemuck::cast_slice(&frame_data))?;
+            gpu.write_buf(&q, bytemuck::cast_slice(&q_in[..n * heads * 128]))?;
+            gpu.write_buf(&k, bytemuck::cast_slice(&k_in[prefix_len * kv * 128..(prefix_len + n) * kv * 128]))?;
+            gpu.write_buf(&v, bytemuck::cast_slice(&v_in[prefix_len * kv * 128..(prefix_len + n) * kv * 128]))?;
+            let mut items = vec![
+                Item::Dispatch2(&p2, bytemuck::cast_slice(&params), (heads + kv) as u32, n as u32, true),
+                Item::Dispatch2(&p3, bytemuck::cast_slice(&params), heads as u32, n as u32, true),
+            ];
+            items.extend(fast_items);
+            gpu.run_items(&items, 1)?;
+            let mut ref_buf = vec![0f32; n * heads * 128];
+            let mut fast_buf = vec![0f32; n * heads * 128];
+            gpu.read_buf(&out_ref, bytemuck::cast_slice_mut(&mut ref_buf))?;
+            gpu.read_buf(&out_fast, bytemuck::cast_slice_mut(&mut fast_buf))?;
+            let max_diff = ref_buf
+                .iter()
+                .zip(&fast_buf)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{label} (kv_q8={kv_q8}) max diff {max_diff} >= 1e-4"
+            );
+            Ok(())
+        };
+
+        check_case(
+            "OP15+16_decode",
+            1,
+            false,
+            vec![
+                Item::Dispatch2(&p15, bytemuck::cast_slice(&params), groups, 8, true),
+                Item::Dispatch2(&p16, bytemuck::cast_slice(&params), heads as u32, 1, true),
+            ],
+        )?;
+        check_case(
+            "OP17_verify_n8",
+            8,
+            false,
+            vec![Item::Dispatch2(&p17, bytemuck::cast_slice(&params), groups, 8, true)],
+        )?;
+        check_case(
+            "OP17_segmented_n8",
+            8,
+            true,
+            vec![Item::Dispatch2(&p17, bytemuck::cast_slice(&params), groups, 8, true)],
+        )?;
+        check_case(
+            "OP18_tiled_n40",
+            40,
+            false,
+            vec![Item::Dispatch2(&p18, bytemuck::cast_slice(&params), groups, 40u32.div_ceil(2), true)],
+        )?;
+    }
+    Ok(())
+}
+
 /// GLIMMER_REFERENCE, if supplied, is a raw f32 logits vector for token IDs 1..=33.
 #[test]
 #[ignore = "set GLIMMER_GGUF to a Muse Glimmer 1.5 checkpoint or synthetic fixture"]
@@ -562,7 +702,48 @@ fn full_graph() -> Result<()> {
     model.reset();
     let (fresh, hit) = model.eval_logits(&gpu, &branch)?;
     assert_eq!(hit, 0);
-    assert!(warm.iter().zip(fresh).all(|(w, f)| (w - f).abs() < tol));
+    let wf_err = warm
+        .iter()
+        .zip(&fresh)
+        .map(|(w, f)| (w - f).abs())
+        .fold(0f32, f32::max);
+    eprintln!("warm vs fresh: max logit delta {wf_err} (tol {tol})");
+    assert!(wf_err < tol);
+    Ok(())
+}
+
+#[test]
+#[ignore = "set GLIMMER_GGUF to verify GPU OP 11 greedy argmax matches CPU argmax bit-for-bit"]
+fn greedy_gpu_argmax_matches_cpu() -> Result<()> {
+    let path = std::env::var("GLIMMER_GGUF")?;
+    let g = Gguf::open(std::path::Path::new(&path))?;
+    let gpu = Gpu::new()?;
+    let mut model = Glimmer::new(&g, &gpu, 320)?;
+    assert!(model.decode_greedy.is_some(), "expected resident decode_greedy");
+    // Check both short (< 256 -> OP 3 + OP 11) and long (>= 256 -> OP 15+16 + OP 11) paths.
+    for (label, prompt_len, n_gen) in [("short", 16usize, 16usize), ("long", 260usize, 8usize)] {
+        let prompt: Vec<u32> = (0..prompt_len).map(|i| 1 + (i % 100) as u32).collect();
+        model.reset();
+        let mut gpu_toks = Vec::new();
+        model.generate(&gpu, &prompt, n_gen, None, &mut |id| {
+            gpu_toks.push(id);
+            true
+        })?;
+        assert_eq!(gpu_toks.len(), n_gen);
+        model.reset();
+        let mut cur = prompt;
+        let mut cpu_toks = Vec::new();
+        for _ in 0..n_gen {
+            let (logits, _) = model.eval_logits(&gpu, &cur)?;
+            let tok = sample::argmax(&logits);
+            cpu_toks.push(tok);
+            cur.push(tok);
+        }
+        assert_eq!(
+            gpu_toks, cpu_toks,
+            "GPU OP 11 greedy ({label}) diverged from CPU argmax"
+        );
+    }
     Ok(())
 }
 
@@ -790,6 +971,210 @@ fn ffn_bandwidth() -> Result<()> {
                 secs * 1e6,
                 bytes as f64 / secs / 1e9
             );
+        }
+    }
+    Ok(())
+}
+
+/// Exact 52-layer per-op timing breakdown at N=1, 8, 16, 256 plus DFlash-2 propose breakdown.
+#[test]
+#[ignore = "set GLIMMER_GGUF (and optional GLIMMER_DRAFT) to profile Glimmer op breakdown"]
+fn glimmer_profile_breakdown() -> Result<()> {
+    use std::time::Instant;
+    let model_path = std::env::var("GLIMMER_GGUF")?;
+    let draft_path = std::env::var("GLIMMER_DRAFT").ok();
+    let mg = Gguf::open(std::path::Path::new(&model_path))?;
+    let (gpu, mut model) = Glimmer::open(
+        &mg,
+        2560,
+        draft_path.as_deref().map(std::path::Path::new),
+        usize::MAX,
+    )?;
+    let steps_per_layer = (model.steps.len() - 2) / 52;
+    assert_eq!(steps_per_layer, 13, "expected 13 steps/layer, got {steps_per_layer}");
+    let names = [
+        "0_attn_q",
+        "1_attn_k",
+        "2_attn_v",
+        "3_attn_gate",
+        "4_op2_rope_kv",
+        "5_op3_attn",
+        "6_attn_out",
+        "7_op14_post_attn",
+        "8_ffn_gate",
+        "9_ffn_up",
+        "10_op4_silu",
+        "11_ffn_down",
+        "12_op14_post_ffn",
+    ];
+    fn median5(mut f: impl FnMut() -> Result<f64>) -> Result<f64> {
+        for _ in 0..2 {
+            let _ = f()?;
+        }
+        let mut ts = [0f64; 5];
+        for t in &mut ts {
+            *t = f()?;
+        }
+        ts.sort_by(f64::total_cmp);
+        Ok(ts[2])
+    }
+    let head_idx = model.steps.len() - 1;
+    // Warm up KV up to pos=1900 so long-context attention reads real cached pages.
+    let warmup_ids: Vec<u32> = (0..1900).map(|i| 1 + (i % 500) as u32).collect();
+    model.prime_prefix(&gpu, &warmup_ids)?;
+
+    for (label, n, pos) in [
+        ("N=1_pos128", 1u32, 128u32),
+        ("N=1_pos1900", 1, 1900),
+        ("N=8_pos1900", 8, 1900),
+        ("N=16_pos1900", 16, 1900),
+        ("N=256_pos1792", 256, 1792),
+    ] {
+        eprintln!("\n=== {label} (52 layers) ===");
+        gpu.write_buf(&model.buffers[0], bytemuck::cast_slice(&[pos, n, 0, 0]))?;
+        let mut total = 0f64;
+        // Initial norm
+        let rec0 = gpu.record_items(&[model.steps[0].item(n)])?;
+        let t0 = median5(|| {
+            let s = Instant::now();
+            gpu.submit_recorded(&rec0)?;
+            Ok(s.elapsed().as_secs_f64() * 1e3)
+        })?;
+        total += t0;
+        eprintln!("  {:<20}: {:7.3} ms", "pre_attn_norm", t0);
+
+        for (si, name) in names.iter().enumerate() {
+            let mut items = Vec::with_capacity(104);
+            for l in 0..52 {
+                model.steps[1 + l * 13 + si].push_items(n, None, false, pos >= 256, &mut items);
+            }
+            let rec = gpu.record_items(&items)?;
+            let ms = median5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(&rec)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?;
+            total += ms;
+            eprintln!("  {:<20}: {:7.3} ms ({:5.1}%)", name, ms, 0.0);
+        }
+
+        // Output head (only when N=1 for 1-row buffer, or verify_head when draft loaded)
+        let mut head_ms = 0f64;
+        if n == 1 {
+            let rech = gpu.record_items(&[model.steps[head_idx].item(1)])?;
+            head_ms = median5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(&rech)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?;
+            total += head_ms;
+            eprintln!("  {:<20}: {:7.3} ms", "output_head_202k", head_ms);
+        }
+
+        // Full recorded end-to-end GPU pass
+        let full_ms = if n == 1 {
+            let cmd = if pos >= 256 {
+                model.decode_long.as_ref().unwrap_or(&model.decode[0])
+            } else {
+                &model.decode[0]
+            };
+            median5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(cmd)?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?
+        } else if n == 8 || n == 16 {
+            if let Some(cmds) = &model.verify_cmds {
+                median5(|| {
+                    let s = Instant::now();
+                    gpu.submit_recorded(&cmds[usize::from(n == 16)])?;
+                    Ok(s.elapsed().as_secs_f64() * 1e3)
+                })?
+            } else {
+                0.0
+            }
+        } else if n == 256 && model.prefill_chunk.is_some() {
+            median5(|| {
+                let s = Instant::now();
+                gpu.submit_recorded(model.prefill_chunk.as_ref().unwrap())?;
+                Ok(s.elapsed().as_secs_f64() * 1e3)
+            })?
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  SUM_52L={total:.3} ms  FULL_RECORDED={full_ms:.3} ms  (head={head_ms:.3} ms)"
+        );
+    }
+
+    // Host-side phase breakdown for N=1 greedy decode
+    eprintln!("\n=== N=1 Host & Sync Phases ===");
+    let emb_ms = median5(|| {
+        let s = Instant::now();
+        let v = model.embed_tokens(&[42])?;
+        std::hint::black_box(v);
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    })?;
+    let inputs = model.embed_tokens(&[42])?;
+    let wr_ms = median5(|| {
+        let s = Instant::now();
+        gpu.write_buf(&model.buffers[0], bytemuck::cast_slice(&[128u32, 1, 0, 0]))?;
+        gpu.write_buf(&model.buffers[1], bytemuck::cast_slice(&inputs))?;
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    })?;
+    let gpu_ms = median5(|| {
+        let s = Instant::now();
+        gpu.submit_recorded(&model.decode[0])?;
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    })?;
+    let rd_ms = median5(|| {
+        let s = Instant::now();
+        gpu.read_buf(&model.buffers[2], bytemuck::cast_slice_mut(&mut model.logits))?;
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    })?;
+    let am_ms = median5(|| {
+        let s = Instant::now();
+        let id = sample::argmax(&model.logits);
+        std::hint::black_box(id);
+        Ok(s.elapsed().as_secs_f64() * 1e3)
+    })?;
+    eprintln!(
+        "  embed={emb_ms:.3}ms write={wr_ms:.3}ms gpu_decode={gpu_ms:.3}ms read_logits_808k={rd_ms:.3}ms argmax={am_ms:.3}ms TOTAL={:.3}ms ({:.2} tok/s)",
+        emb_ms + wr_ms + gpu_ms + rd_ms + am_ms,
+        1000.0 / (emb_ms + wr_ms + gpu_ms + rd_ms + am_ms)
+    );
+    if let Some((short_cmd, _, winner)) = &model.decode_greedy {
+        let gg_ms = median5(|| {
+            let s = Instant::now();
+            gpu.submit_recorded(short_cmd)?;
+            Ok(s.elapsed().as_secs_f64() * 1e3)
+        })?;
+        let mut out = [0u32; 1];
+        let r4_ms = median5(|| {
+            let s = Instant::now();
+            gpu.read_buf(winner, bytemuck::cast_slice_mut(&mut out))?;
+            Ok(s.elapsed().as_secs_f64() * 1e3)
+        })?;
+        eprintln!(
+            "  decode_greedy: embed={emb_ms:.3}ms write={wr_ms:.3}ms gpu_decode_op11={gg_ms:.3}ms read_4b={r4_ms:.3}ms TOTAL={:.3}ms ({:.2} tok/s)",
+            emb_ms + wr_ms + gg_ms + r4_ms,
+            1000.0 / (emb_ms + wr_ms + gg_ms + r4_ms)
+        );
+    }
+
+    if let Some(d) = &model.draft {
+        eprintln!("\n=== DFlash-2 Propose Breakdown ===");
+        for n in [8usize, 16] {
+            d.profile_propose(
+                &gpu,
+                &model.buffers,
+                model.hidden,
+                model.emb,
+                model.emb_type,
+                &model.mapping,
+                1900,
+                n,
+            )?;
         }
     }
     Ok(())
