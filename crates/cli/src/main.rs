@@ -146,6 +146,11 @@ fn main() -> Result<()> {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
                     let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(
+                        slots == 1,
+                        "native NemoChonk supports only 1 slot (got --slots {slots})"
+                    );
+                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
                     if let Ok(dev) = cuda::runtime::Device::get(0) {
@@ -170,8 +175,8 @@ fn main() -> Result<()> {
                         let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
                         opts.fp8_weights = !bf16;
                         opts.kv_fp8 = !kv_bf16;
-                        let est = model::nemochonk::estimate_metal_budget_bytes(&cfg, ctx, 512, opts)?;
-                        (est.weights as usize, est.kv as usize * slots, est.state as usize * slots, est.fixed as usize)
+                        let est = model::nemochonk::estimate_metal_budget_bytes(&cfg, ctx, chunk, opts)?;
+                        (est.weights as usize, est.kv as usize, est.state as usize, est.fixed as usize)
                     };
                     #[cfg(not(all(target_os = "macos", feature = "vulkan")))]
                     let (weights_bytes, kv_bytes, state_bytes, fixed_bytes) = {
@@ -197,7 +202,8 @@ fn main() -> Result<()> {
                         let mtp_fuse = if cfg.mtp_n_layers > 0 { lin_b(cfg.dim * cfg.dim * 2) } else { 0 };
                         let wb = emb + moe_blocks * moe_per + dense_blocks * dense_per
                             + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per + mtp_fuse;
-                        let t_kv_row = if kv_bf16 { 2 * cfg.head_dim * 2 } else { 2 * cfg.head_dim + 16 };
+                        let trunk_fp8 = cfg.dsa_fp8_kv_cache && !kv_bf16;
+                        let t_kv_row = if trunk_fp8 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
                         let m_kv_row = if cfg.mtp_fp8_kv_cache && !kv_bf16 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
                         let idx_row = cfg.dsa_head_dim + 4;
                         let kb = ctx * slots * (cfg.num_dsa_blocks() * (t_kv_row + idx_row)

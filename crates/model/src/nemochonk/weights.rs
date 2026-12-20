@@ -491,7 +491,9 @@ fn load_latent_moe(
     has_wide_reader: bool,
     total: &mut u64,
 ) -> Result<NemoLatentMoEMetal> {
-    let shortcut_read_logit = if has_wide_reader {
+    let load_shortcut_reader = has_wide_reader && cfg.moe_shortcut;
+    let load_shortcut_norm = load_shortcut_reader || (!has_wide_reader && cfg.mtp_shortcut_moe);
+    let shortcut_read_logit = if load_shortcut_reader {
         Some(alloc_from_slice(
             gpu,
             st.get(&format!("{pfx}.shortcut_moe_reader.read_logit"), Dtype::Bf16, &[cfg.num_residuals])?,
@@ -500,11 +502,17 @@ fn load_latent_moe(
     } else {
         None
     };
-    let shortcut_pre_norm_w = alloc_from_slice(
-        gpu,
-        st.get(&format!("{pfx}.shortcut_moe_pre_norm.weight"), Dtype::Bf16, &[cfg.dim])?,
-        total,
-    )?;
+    let shortcut_pre_norm_w = if load_shortcut_norm {
+        alloc_from_slice(
+            gpu,
+            st.get(&format!("{pfx}.shortcut_moe_pre_norm.weight"), Dtype::Bf16, &[cfg.dim])?,
+            total,
+        )?
+    } else {
+        // Keep a valid placeholder binding for the MTP placeholder pipe when shortcut-MoE is
+        // disabled; the tensor is never read in that case.
+        alloc_from_slice(gpu, &[0u8; 16], total)?
+    };
     let gate_b = st.get(&format!("{pfx}.gate.weight"), Dtype::Bf16, &[cfg.moe_num_experts, cfg.dim])?;
     let down_b = st.get(
         &format!("{pfx}.routed_expert_down_proj.weight"),

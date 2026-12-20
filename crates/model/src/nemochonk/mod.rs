@@ -209,6 +209,35 @@ pub fn validate_metal_config(cfg: &NemoChonkConfig) -> Result<()> {
         ensure!(cfg.gdp_num_householder == 3, "NemoChonk Metal requires gdp_num_householder == 3 (got {})", cfg.gdp_num_householder);
         ensure!(cfg.gdp_conv_kernel == 4, "NemoChonk Metal requires gdp_conv_kernel == 4 (got {})", cfg.gdp_conv_kernel);
     }
+    // The FP8 DSA KV layout is Mistral's 528-byte (`2*256 + 16`) row format. Require the
+    // matching head width whenever the config asks for FP8 KV rather than silently using it
+    // for a different layout.
+    if cfg.dsa_fp8_kv_cache || (cfg.mtp_n_layers > 0 && cfg.mtp_fp8_kv_cache) {
+        ensure!(
+            cfg.head_dim == 256,
+            "NemoChonk Metal FP8 DSA KV cache requires head_dim == 256 (got {})",
+            cfg.head_dim
+        );
+    }
+    ensure!(
+        cfg.dsa_fp8_indexer,
+        "NemoChonk Metal requires dsa.fp8_indexer == true"
+    );
+    ensure!(
+        cfg.moe_latent_rms_norm,
+        "NemoChonk Metal requires moe.expert_latent_rms_norm == true"
+    );
+    if cfg.mtp_n_layers > 0 {
+        ensure!(
+            cfg.mtp_n_layers == 1,
+            "NemoChonk Metal supports exactly 1 MTP layer (got {})",
+            cfg.mtp_n_layers
+        );
+        ensure!(
+            cfg.mtp_is_moe,
+            "NemoChonk Metal only supports MoE MTP (got mtp.is_moe == false)"
+        );
+    }
     Ok(())
 }
 
@@ -288,7 +317,8 @@ pub fn estimate_metal_budget_bytes(
     .try_fold(0u64, cadd)?;
 
     let idx_row = (cfg.dsa_head_dim + 4) as u64;
-    let trunk_kv_row = if opts.kv_fp8 { (2 * cfg.head_dim + 16) as u64 } else { (2 * cfg.head_dim * 2) as u64 };
+    let trunk_fp8 = cfg.dsa_fp8_kv_cache && opts.kv_fp8;
+    let trunk_kv_row = if trunk_fp8 { (2 * cfg.head_dim + 16) as u64 } else { (2 * cfg.head_dim * 2) as u64 };
     let mtp_kv_row = if cfg.mtp_fp8_kv_cache && opts.kv_fp8 {
         (2 * cfg.head_dim + 16) as u64
     } else {
@@ -334,7 +364,7 @@ pub fn estimate_metal_budget_bytes(
     let per_tok_bytes = [
         4u64,
         cmul(cfg.num_residuals as u64, cmul(dim_u, 2)?)?,
-        cmul(dim_u, 2)? * 6,
+        cmul(dim_u, 2)? * 7,
         cmul(gdp_proj_stride, 2)?,
         cmul(cfg.gdp_conv_dim() as u64, 2)?,
         cmul(cfg.gdp_v_heads as u64, 4 * 128 * 4)?,
@@ -350,7 +380,7 @@ pub fn estimate_metal_budget_bytes(
         cmul(dense_h_max, 2)?,
         cmul((cfg.moe_num_experts + cfg.moe_latent_dim) as u64, 2)?,
         cmul(cfg.moe_latent_dim as u64, 6)?,
-        cmul(cfg.moe_top_k as u64, 16)?, // ids + wts + sorted + tile_map (8B)
+        cmul(cfg.moe_top_k as u64, 20)?, // ids + wts + sorted + tile_map (8B)
         cmul(dim_u, 8)?, // mtp_cat (4B) + mtp_res (2B) + mtp_step_h (2B)
     ]
     .into_iter()
@@ -364,7 +394,8 @@ pub fn estimate_metal_budget_bytes(
         align16(cmul(cfg.moe_num_experts as u64 + 1, 4)?)?,
         align16(cmul(cfg.moe_num_experts as u64, 8)?)?,
     )?;
-    let fixed = [ckpts, ring, score_strip, logits_buf, moe_scratch, ws_batch, split_scratch, fixed_misc, 16u64 << 20]
+    let mtp_prev_h = align16(cmul(dim_u, 2)?)?;
+    let fixed = [ckpts, ring, score_strip, logits_buf, moe_scratch, ws_batch, split_scratch, fixed_misc, mtp_prev_h, 16u64 << 20]
         .into_iter()
         .try_fold(0u64, cadd)?;
 
@@ -1380,7 +1411,8 @@ impl NemoChonkMetal {
         let mut dsa_slots = Vec::new();
         let gdp_state_bytes = cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4;
         let gdp_conv_bytes = gdp_conv_dim * (cfg.gdp_conv_kernel - 1) * 2;
-        let kv_row_bytes = if opts.kv_fp8 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
+        let use_trunk_fp8_kv = cfg.dsa_fp8_kv_cache && opts.kv_fp8;
+        let kv_row_bytes = if use_trunk_fp8_kv { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
         let idx_row_bytes = cfg.dsa_head_dim + 4;
 
         for blk in &weights.blocks {
@@ -1404,7 +1436,7 @@ impl NemoChonkMetal {
                     dsa_slots.push(DsaCacheSlot {
                         kv_cache: alloc_zeroed(&gpu, kv_sz)?,
                         idx_cache: alloc_zeroed(&gpu, idx_sz)?,
-                        fp8_kv: opts.kv_fp8,
+                        fp8_kv: use_trunk_fp8_kv,
                     });
                     total_alloc += kv_sz + idx_sz;
                 }
@@ -1428,10 +1460,12 @@ impl NemoChonkMetal {
 
         let n_ring_slots = if cfg.blocks.len() <= 8 { 4 } else { 16 };
         let prefix_ring = NemoPrefixRing::alloc(&gpu, &cfg, &gdp_slots, n_ring_slots)?;
+        let ring_last_h_bytes = (cfg.dim * 2).max(16) as u64;
         for s in &prefix_ring.slots {
             for g in &gdp_slots {
                 total_alloc += g.state_len + g.conv_len;
             }
+            total_alloc += ring_last_h_bytes;
             let _ = s;
         }
 
@@ -1564,13 +1598,21 @@ impl NemoChonkMetal {
         let mut prev_is_mixer = false;
 
         for blk in &weights.blocks {
-            let moe_sc_logit = match &blk.ffn {
-                NemoFfnMetal::LatentMoE { moe, .. } => moe.shortcut_read_logit.as_ref(),
-                _ => None,
+            let moe_sc_logit = if cfg.moe_shortcut {
+                match &blk.ffn {
+                    NemoFfnMetal::LatentMoE { moe, .. } => moe.shortcut_read_logit.as_ref(),
+                    _ => None,
+                }
+            } else {
+                None
             };
-            let moe_sc_norm = match &blk.ffn {
-                NemoFfnMetal::LatentMoE { moe, .. } => Some(&moe.shortcut_pre_norm_w),
-                _ => None,
+            let moe_sc_norm = if cfg.moe_shortcut {
+                match &blk.ffn {
+                    NemoFfnMetal::LatentMoE { moe, .. } => Some(&moe.shortcut_pre_norm_w),
+                    _ => None,
+                }
+            } else {
+                None
             };
             let has_o2 = moe_sc_logit.is_some();
             let flags = u32::from(prev_upd.has_update)
@@ -1807,7 +1849,8 @@ impl NemoChonkMetal {
                         256,
                     )?;
                     let f_pc = wide_pc(dim, cfg.num_residuals, 1u32 | 4u32, cfg.max_forget, cfg.norm_eps);
-                    let mp = make_moe_pipes(&gpu, &cfg, &ws, moe, f_pre, f_pc, &ws.x_shortcut, &ws.x_ffn)?;
+                    let x_sc_buf = if cfg.moe_shortcut { &ws.x_shortcut } else { &ws.x_ffn };
+                    let mp = make_moe_pipes(&gpu, &cfg, &ws, moe, f_pre, f_pc, x_sc_buf, &ws.x_ffn)?;
                     prev_conn = Some(conn);
                     prev_upd = PendingWrite { has_update: true, has_extra: true };
                     prev_is_mixer = false;
@@ -1979,7 +2022,7 @@ impl NemoChonkMetal {
             last_stats: NemoSpecStats::default(),
             fixed_mtp_depth: None,
             adaptive_mtp: true,
-            kv_fp8: opts.kv_fp8,
+            kv_fp8: use_trunk_fp8_kv,
             fp8_weights: opts.fp8_weights,
             use_recorded,
             profile,
@@ -2178,6 +2221,10 @@ impl NemoChonkMetal {
     pub fn clear_prefix_cache(&mut self) {
         self.prefix_ring.clear();
         self.suffix.clear();
+        self.active_tokens.clear();
+        self.pos = 0;
+        self.mtp_pos = 0;
+        self.last_hit = 0;
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -2642,9 +2689,15 @@ impl NemoChonkMetal {
     }
 
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
-        if prefix.is_empty() || prefix.len() > self.max_ctx {
+        if prefix.is_empty() {
             return Ok(0);
         }
+        ensure!(
+            prefix.len() <= self.max_ctx,
+            "prefix length {} exceeds max_ctx {}",
+            prefix.len(),
+            self.max_ctx
+        );
         self.prefix_ring.unpin_all();
         self.prefill_internal(prefix, false)?;
         // Invariant: `prefill_internal` leaves the final trunk hidden state in row 0.

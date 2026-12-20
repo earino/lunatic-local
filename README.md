@@ -153,7 +153,7 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 
 | Category | Model Families |
 |---|---|
-| **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(CUDA `sm_120a`/`sm_86`, Metal & Vulkan RDNA 3.5 / Intel Xe + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
+| **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000 and Apple Silicon Metal), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(CUDA `sm_120a`/`sm_86`, Metal & Vulkan RDNA 3.5 / Intel Xe + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
 | **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal + opt-in `LUNATIC_HY_BATCH=16` concurrent batching) |
 | **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` &amp; `/v1/decisions` with shared prefix caching (no second model needed) |
 | **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK; **Nano also on x86_64 CPU** with AVX2/FMA/AVX-512 dispatch), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |

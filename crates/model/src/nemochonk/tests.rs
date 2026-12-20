@@ -85,6 +85,40 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
+fn validate_metal_config_rejects_unsupported_profiles_and_allows_valid_flags() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let cfg = write_toy_nemochonk_checkpoint(tmp.path())?;
+    validate_metal_config(&cfg)?;
+
+    // Config-driven feature flags that the Metal path supports must remain accepted.
+    let mut alt = cfg.clone();
+    alt.moe_shortcut = false;
+    alt.dsa_fp8_kv_cache = false;
+    validate_metal_config(&alt)?;
+
+    let mut bad = cfg.clone();
+    bad.mtp_n_layers = 2;
+    assert!(validate_metal_config(&bad).is_err(), "mtp_n_layers > 1 must be rejected");
+
+    let mut bad = cfg.clone();
+    bad.mtp_is_moe = false;
+    assert!(validate_metal_config(&bad).is_err(), "dense MTP must be rejected");
+
+    let mut bad = cfg.clone();
+    bad.head_dim = 128;
+    assert!(validate_metal_config(&bad).is_err(), "FP8 KV with head_dim != 256 must be rejected");
+
+    let mut bad = cfg.clone();
+    bad.moe_latent_rms_norm = false;
+    assert!(validate_metal_config(&bad).is_err(), "disabled latent RMSNorm must be rejected");
+
+    let mut bad = cfg.clone();
+    bad.dsa_fp8_indexer = false;
+    assert!(validate_metal_config(&bad).is_err(), "non-FP8 indexer must be rejected");
+    Ok(())
+}
+
+#[test]
 fn op_wide_residual_write_dual_read_rmsnorm_matches_cpu() -> Result<()> {
     let Some(gpu) = maybe_gpu() else { return Ok(()); };
     let (m, dim, n_res) = (3usize, 128usize, 3usize);
@@ -861,6 +895,33 @@ fn e2e_toy_prefill_eval_logits_and_prefix_cache_match_cpu() -> Result<()> {
     let gpu_logits_cached = eng.eval_logits(&prompt)?;
     assert_eq!(eng.last_prefix_hit(), prompt.len());
     assert!(max_abs_diff(&gpu_logits_cached, &gpu_logits) <= 1e-5);
+    Ok(())
+}
+
+#[test]
+fn e2e_toy_non_shortcut_moe_and_bf16_kv_match_cpu() -> Result<()> {
+    let Some(_) = maybe_gpu() else { return Ok(()); };
+    let tmp = tempfile::tempdir()?;
+    write_toy_nemochonk_checkpoint(tmp.path())?;
+    let params = tmp.path().join("params.json");
+    let txt = std::fs::read_to_string(&params)?;
+    let txt = txt
+        .replace("\"shortcut_moe_pos1\": true", "\"shortcut_moe_pos1\": false")
+        .replace("\"fp8_kv_cache\": true", "\"fp8_kv_cache\": false");
+    std::fs::write(&params, txt)?;
+
+    let prompt = [2u32, 7, 13, 19, 23, 5, 11];
+    let cpu_logits = cpu_nemochonk_forward_logits(tmp.path(), &prompt)?;
+    let mut eng = NemoChonkMetal::open(
+        tmp.path(),
+        256,
+        16,
+        NemoChonkMetalOpts { fp8_weights: false, kv_fp8: true, load_mtp: true, use_recorded: false },
+    )?;
+    let gpu_logits = eng.eval_logits(&prompt)?;
+    let err = max_abs_diff(&gpu_logits, &cpu_logits);
+    assert!(err <= 0.15, "non-shortcut/BF16-KV toy max diff {err}");
+    assert_eq!(greedy_argmax(&gpu_logits), greedy_argmax(&cpu_logits));
     Ok(())
 }
 
