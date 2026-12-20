@@ -1198,6 +1198,29 @@ mod tests {
     }
 
     #[test]
+    fn mac_128gb_fits_nemochonk() {
+        let host = mock_mac(128.0, 107.5);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
+            .expect("missing NemoChonk on 128 GiB Apple Silicon");
+        assert!(nc.status.runnable());
+        assert!(nc.quant.recommended);
+    }
+
+    #[test]
+    fn mac_64gb_too_small_for_nemochonk() {
+        let host = mock_mac(64.0, 48.0);
+        let entries = evaluate_fit(&host, &ProbeOptions { show_all: true, ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
+            .expect("expected NemoChonk entry when show_all=true");
+        assert!(!nc.status.runnable());
+    }
+
+    #[test]
     fn mac_16gb_fits_small_models_and_asr_but_not_qwen4_q8() {
         let host = mock_mac(16.0, 11.5);
         let entries = evaluate_fit(&host, &ProbeOptions::default());

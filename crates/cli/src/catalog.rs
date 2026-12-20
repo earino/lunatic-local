@@ -173,6 +173,12 @@ const BLACKWELL_HW: &[&str] = &[
     "nvidia-dgx-spark",
 ];
 
+const BLACKWELL_AND_APPLE_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+];
+
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
@@ -918,8 +924,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 51.9,
             recommended: true,
             min_tp: 1,
-            hardware_ids: BLACKWELL_HW,
-            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96 GB RTX PRO 6000 / 128 GB DGX Spark",
+            hardware_ids: BLACKWELL_AND_APPLE_HW,
+            notes: "native Mistral consolidated-*.safetensors + depth-3 MTP on 96+ GB Apple Silicon (Metal 4), 96 GB RTX PRO 6000, and 128 GB DGX Spark",
         }],
     },
     // ── ASR ─────────────────────────────────────────────────────────────────
