@@ -210,6 +210,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
         if model.arch == "muse-glimmer" && (opts.slots != 1 || !(1..=1_048_576).contains(&opts.ctx)) {
             continue;
         }
+        if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
+            continue;
+        }
         for quant in model.quants {
             if !quant.hardware_ids.contains(&target_id) {
                 continue;

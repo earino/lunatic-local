@@ -144,7 +144,8 @@ pub fn compile_op_mpp_strict(
     mpp_req: i32,
 ) -> Result<Pipe> {
     let m = if mpp_req > 0 && matches!(op, 10 | 12) { mpp_req } else { 0 };
-    let src = format!("#define OP {op}\n#define USE_MPP {m}\n{MSL}");
+    let strict = i32::from(m > 0);
+    let src = format!("#define OP {op}\n#define USE_MPP {m}\n#define NC_STRICT_MPP {strict}\n{MSL}");
     gpu.native_pipe(&src, bufs, push_size, local_size)
 }
 
@@ -175,7 +176,11 @@ pub fn validate_metal_config(cfg: &NemoChonkConfig) -> Result<()> {
         cfg.head_dim
     );
     ensure!(cfg.dsa_n_heads <= 4, "NemoChonk Metal requires dsa_n_heads <= 4 (got {})", cfg.dsa_n_heads);
-    ensure!(cfg.dsa_head_dim <= 128, "NemoChonk Metal requires dsa_head_dim <= 128 (got {})", cfg.dsa_head_dim);
+    ensure!(
+        cfg.dsa_head_dim > 0 && cfg.dsa_head_dim <= 128 && cfg.dsa_head_dim.is_multiple_of(4),
+        "NemoChonk Metal requires 0 < dsa_head_dim <= 128 and divisible by 4 (got {})",
+        cfg.dsa_head_dim
+    );
     ensure!(cfg.dim > 0 && cfg.dim.is_multiple_of(32), "NemoChonk Metal requires dim divisible by 32 (got {})", cfg.dim);
     ensure!(cfg.num_residuals == 3, "NemoChonk Metal requires num_residuals == 3 (got {})", cfg.num_residuals);
     ensure!(
@@ -305,13 +310,61 @@ pub fn estimate_metal_budget_bytes(
     let n_ring_slots = if cfg.blocks.len() <= 8 { 4u64 } else { 16u64 };
     let ckpts = cmul(state, MAX_SPEC_W.saturating_sub(1) as u64)?;
     let ring = cmul(state, n_ring_slots)?;
-    let score_strip = cmul(cmul(strip_m, eff_ctx)?, 2)?;
-    let logits_buf = cmul(cmul(MAX_SPEC_W as u64, cfg.vocab_size as u64)?, 4)?;
-    let moe_scratch = cmul(
-        cmul(max_batch, cfg.moe_top_k as u64)?,
-        ((cfg.moe_expert_hidden_dim + cfg.moe_latent_dim) * 4) as u64,
+    let align16 = |sz: u64| -> Result<u64> {
+        let base = sz.max(16);
+        base.checked_add(15).map(|v| v & !15).ok_or_else(|| anyhow::anyhow!("budget overflow"))
+    };
+    let topk_cap = cfg.dsa_topk.max(cfg.mtp_dsa_topk).min(max_ctx.max(1)) as u64;
+    let sh_hid = cmul(cfg.moe_expert_hidden_dim as u64, cfg.moe_num_shared_experts as u64)?;
+    let dense_h_max = (cfg.hidden_dim as u64).max(sh_hid);
+    let qkv_stride = cmul((cfg.n_heads + 2 * cfg.n_kv_heads) as u64, cfg.head_dim as u64)?;
+    let gdp_proj_stride = (cfg.gdp_conv_dim()
+        + cfg.gdp_o_dim()
+        + cfg.gdp_v_heads
+        + cfg.gdp_v_heads * cfg.gdp_num_householder) as u64;
+    let max_splits = if max_ctx >= 512 { 8u64 } else { 1u64 };
+    let dim_u = cfg.dim as u64;
+    let score_strip = align16(cmul(cmul(strip_m, eff_ctx)?, 2)?)?;
+    let logits_buf = align16(cmul(cmul(MAX_SPEC_W as u64, cfg.vocab_size as u64)?, 4)?)?;
+    let moe_scratch = cadd(
+        align16(cmul(cmul(max_batch, cfg.moe_top_k as u64)?, (cfg.moe_expert_hidden_dim * 4) as u64)?)?,
+        align16(cmul(cmul(max_batch, cfg.moe_top_k as u64)?, (cfg.moe_latent_dim * 4) as u64)?)?,
     )?;
-    let fixed = [ckpts, ring, score_strip, logits_buf, moe_scratch, 128u64 << 20]
+    // Exact per-batch workspace bytes matching `Workspace` allocations in `open_with_gpu`.
+    let per_tok_bytes = [
+        4u64,
+        cmul(cfg.num_residuals as u64, cmul(dim_u, 2)?)?,
+        cmul(dim_u, 2)? * 6,
+        cmul(gdp_proj_stride, 2)?,
+        cmul(cfg.gdp_conv_dim() as u64, 2)?,
+        cmul(cfg.gdp_v_heads as u64, 4 * 128 * 4)?,
+        cmul(cfg.gdp_v_heads as u64, 4 * 4)?,
+        cmul(cfg.gdp_o_dim() as u64, 6)?,
+        cmul(qkv_stride, 2)?,
+        cmul(dim_u, 2)?,
+        cmul(cfg.dsa_n_heads as u64, cmul(cfg.dsa_head_dim as u64, 3)?)?,
+        cmul((cfg.dsa_head_dim + cfg.dsa_n_heads) as u64, 2)?,
+        cmul(cfg.dsa_n_heads as u64, 4)?,
+        cmul(topk_cap, 4)?,
+        cmul(cmul(cfg.n_heads as u64, cfg.head_dim as u64)?, 2)?,
+        cmul(dense_h_max, 2)?,
+        cmul((cfg.moe_num_experts + cfg.moe_latent_dim) as u64, 2)?,
+        cmul(cfg.moe_latent_dim as u64, 6)?,
+        cmul(cfg.moe_top_k as u64, 16)?, // ids + wts + sorted + tile_map (8B)
+        cmul(dim_u, 8)?, // mtp_cat (4B) + mtp_res (2B) + mtp_step_h (2B)
+    ]
+    .into_iter()
+    .try_fold(0u64, cadd)?;
+    let ws_batch = cmul(max_batch, per_tok_bytes)?;
+    let split_scratch = cadd(
+        align16(cmul(cmul(MAX_SPEC_W as u64, cfg.n_heads as u64)?, cmul(max_splits, (cfg.head_dim * 4) as u64)?)?)?,
+        align16(cmul(cmul(MAX_SPEC_W as u64, cfg.n_heads as u64)?, cmul(max_splits, 8)?)?)?,
+    )?;
+    let fixed_misc = cadd(
+        align16(cmul(cfg.moe_num_experts as u64 + 1, 4)?)?,
+        align16(cmul(cfg.moe_num_experts as u64, 8)?)?,
+    )?;
+    let fixed = [ckpts, ring, score_strip, logits_buf, moe_scratch, ws_batch, split_scratch, fixed_misc, 16u64 << 20]
         .into_iter()
         .try_fold(0u64, cadd)?;
 
@@ -356,7 +409,8 @@ fn build_linear_pipe(
     let op = if is_gemm { linear_op_gemm(w) } else { linear_op_gemv(w) };
     match w {
         LinearWeight::Mxfp8 { codes, scales } => {
-            compile_op(gpu, op, &[frame, x, codes, scales, out_bf16, out_f32], 16, 128)
+            let local = if is_gemm { 256 } else { 128 };
+            compile_op(gpu, op, &[frame, x, codes, scales, out_bf16, out_f32], 16, local)
         }
         LinearWeight::Bf16(wb) => {
             compile_op(gpu, op, &[frame, x, wb, out_bf16, out_f32], 16, 128)
@@ -369,6 +423,7 @@ struct LinearPipes {
     gemm: Pipe,
     out_dim: usize,
     in_dim: usize,
+    is_mxfp8: bool,
     pc: [u8; 16],
 }
 
@@ -396,6 +451,7 @@ impl LinearPipes {
             gemm: build_linear_pipe(gpu, true, frame, x, w, out_bf16, out_f32)?,
             out_dim,
             in_dim,
+            is_mxfp8: matches!(w, LinearWeight::Mxfp8 { .. }),
             pc,
         })
     }
@@ -433,6 +489,7 @@ struct DsaPipes {
     kv_write: Pipe,
     kv_write_pc: [u8; 32],
     idx_scores: Pipe,
+    idx_scores_tiled: Option<Pipe>,
     idx_scores_pc: [u8; 16],
     idx_strip_pcs: [[u8; 16]; 8],
     topk: Pipe,
@@ -592,7 +649,7 @@ struct RecordedSet {
 }
 
 pub struct NemoChonkMetal {
-    pub cfg: NemoChonkConfig,
+    cfg: NemoChonkConfig,
     gpu: Gpu,
     weights: NemoChonkWeightsMetal,
     ws: Workspace,
@@ -758,6 +815,23 @@ fn make_dsa_pipes(
         16,
         128,
     )?;
+    let idx_scores_tiled = if cfg.dsa_n_heads == 4 && cfg.dsa_head_dim == 128 {
+        Some(compile_op(
+            gpu,
+            30,
+            &[
+                &ws.frame,
+                &ws.dsa_iq_fp8,
+                &ws.dsa_iw_scaled,
+                &cache.idx_cache,
+                &ws.dsa_scores_u16,
+            ],
+            16,
+            128,
+        )?)
+    } else {
+        None
+    };
     let idx_scores_pc: [u8; 16] = *bytemuck::bytes_of(&[
         cfg.dsa_n_heads as i32,
         cfg.dsa_head_dim as i32,
@@ -857,6 +931,7 @@ fn make_dsa_pipes(
         kv_write,
         kv_write_pc,
         idx_scores,
+        idx_scores_tiled,
         idx_scores_pc,
         idx_strip_pcs,
         topk,
@@ -2078,6 +2153,7 @@ impl NemoChonkMetal {
     // Public Metadata & State Management API
     // ========================================================================
 
+    pub fn cfg(&self) -> &NemoChonkConfig { &self.cfg }
     pub fn device_name(&self) -> String { self.gpu.device_name() }
     pub fn weights_bytes(&self) -> u64 { self.weights.total_bytes }
     pub fn has_draft(&self) -> bool { self.weights.mtp.is_some() }
@@ -2308,12 +2384,28 @@ impl NemoChonkMetal {
                     vc.push(Item::Dispatch(&d.kv_write, &d.kv_write_pc, m as u32));
                     let active_kv = self.max_ctx;
                     if m <= DSA_SCORE_STRIP_M {
-                        vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(active_kv, 128), m as u32, true));
+                        if m >= 16 {
+                            if let Some(tiled) = &d.idx_scores_tiled {
+                                vc.push(Item::Dispatch2(tiled, &d.idx_scores_pc, ceil_div(active_kv, 32), ceil_div(m, 32), true));
+                            } else {
+                                vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(active_kv, 128), m as u32, true));
+                            }
+                        } else {
+                            vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(active_kv, 128), m as u32, true));
+                        }
                         vc.push(Item::Dispatch(&d.topk, &d.topk_pc, m as u32));
                     } else {
                         for (s_idx, m_off) in (0..m).step_by(DSA_SCORE_STRIP_M).enumerate() {
                             let m_cur = (m - m_off).min(DSA_SCORE_STRIP_M) as u32;
-                            vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(active_kv, 128), m_cur, true));
+                            if m_cur >= 16 {
+                                if let Some(tiled) = &d.idx_scores_tiled {
+                                    vc.push(Item::Dispatch2(tiled, &d.idx_strip_pcs[s_idx], ceil_div(active_kv, 32), ceil_div(m_cur as usize, 32), true));
+                                } else {
+                                    vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(active_kv, 128), m_cur, true));
+                                }
+                            } else {
+                                vc.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(active_kv, 128), m_cur, true));
+                            }
                             vc.push(Item::Dispatch(&d.topk, &d.topk_strip_pcs[s_idx], m_cur));
                         }
                     }
@@ -2358,8 +2450,8 @@ impl NemoChonkMetal {
                     } else {
                         let max_tiles = (m * k).min(self.cfg.moe_num_experts + (m * k) / 16) as u32;
                         v2.push(Item::Dispatch(&mp.build_tiles, &mp.tiles_pc, 1));
-                        v2.push(Item::Dispatch2(&mp.w1_grp, &mp.w1_grp_pc, ceil_div(hid, 32), max_tiles, true));
-                        v2.push(Item::Dispatch2(&mp.w2_grp, &mp.w2_grp_pc, ceil_div(lat, 32), max_tiles, true));
+                        v2.push(Item::Dispatch2(&mp.w1_grp, &mp.w1_grp_pc, ceil_div(hid, 64), max_tiles, true));
+                        v2.push(Item::Dispatch2(&mp.w2_grp, &mp.w2_grp_pc, ceil_div(lat, 64), max_tiles, true));
                     }
                     t_moe_w12 += time_items(&v2)?;
                     let mut v3 = Vec::new();
@@ -2632,7 +2724,15 @@ impl NemoChonkMetal {
             tok
         } else {
             let logits = self.read_logits_row(0)?;
-            self.sample_from_logits(&logits, self.pos + 1, sample_cfg, &self.active_tokens)
+            let use_rep = sample_cfg.is_some_and(|(c, _)| c.rep_penalty > 1.0);
+            if use_rep {
+                let mut seen = Vec::with_capacity(self.active_tokens.len() + 1);
+                seen.extend_from_slice(&self.active_tokens);
+                seen.push(cur_tok);
+                self.sample_from_logits(&logits, self.pos + 1, sample_cfg, &seen)
+            } else {
+                self.sample_from_logits(&logits, self.pos + 1, sample_cfg, &[])
+            }
         };
         if self.mtp.is_some() {
             self.gpu.run_items(
@@ -2781,10 +2881,10 @@ impl NemoChonkMetal {
         let mut emitted = 1usize;
         let mut cur_tok = tok0;
         let mut ctx_burst_cooldown = 0usize;
-        let mut ema_acc: f32 = 0.8;
+        let mut ema_acc: f32 = 0.5;
         let mut cur_mtp_depth: usize = self
             .fixed_mtp_depth
-            .unwrap_or(if self.adaptive_mtp && self.cfg.moe_num_experts >= 128 { 2 } else { self.cfg.mtp_depth });
+            .unwrap_or(if self.adaptive_mtp && self.cfg.moe_num_experts >= 128 { 1 } else { self.cfg.mtp_depth });
         let mut last_mtp_ok = use_mtp && self.pos > 0 && self.mtp_pos + 1 == self.pos;
 
         while emitted < max_new && self.pos < self.max_ctx {
@@ -2856,14 +2956,17 @@ impl NemoChonkMetal {
                         ctx_burst_cooldown = 6;
                     }
                     if used_mtp && self.adaptive_mtp && self.cfg.moe_num_experts >= 128 {
+                        // On 512-expert MoEs, each extra draft token costs ~10.7-11.6 ms/rnd
+                        // (draft pass + unique expert reads in verify), so only promote when
+                        // acceptance clearly pays for the extra bandwidth.
                         ema_acc = 0.8 * ema_acc + 0.2 * (n_acc as f32);
-                        if cur_mtp_depth == 1 && ema_acc >= 0.68 {
+                        if cur_mtp_depth == 1 && ema_acc >= 0.80 {
                             cur_mtp_depth = 2.min(self.cfg.mtp_depth);
-                        } else if cur_mtp_depth == 2 && ema_acc >= 1.55 {
+                        } else if cur_mtp_depth == 2 && ema_acc >= 1.80 {
                             cur_mtp_depth = 3.min(self.cfg.mtp_depth);
-                        } else if cur_mtp_depth == 3 && ema_acc < 1.35 {
+                        } else if cur_mtp_depth == 3 && ema_acc < 1.60 {
                             cur_mtp_depth = 2;
-                        } else if cur_mtp_depth == 2 && ema_acc < 0.58 {
+                        } else if cur_mtp_depth == 2 && ema_acc < 0.70 {
                             cur_mtp_depth = 1;
                         }
                     }
@@ -2963,6 +3066,14 @@ fn push_lin<'a>(lp: &'a LinearPipes, m: usize, out: &mut Vec<Item<'a>>) {
     let _ = lp.in_dim;
     if m <= 4 {
         out.push(Item::Dispatch(&lp.gemv, &lp.pc, ceil_div(lp.out_dim, 8)));
+    } else if lp.is_mxfp8 {
+        out.push(Item::Dispatch2(
+            &lp.gemm,
+            &lp.pc,
+            ceil_div(lp.out_dim, 64),
+            ceil_div(m, 64),
+            true,
+        ));
     } else {
         out.push(Item::Dispatch2(
             &lp.gemm,
@@ -2982,12 +3093,28 @@ fn push_dsa<'a>(d: &'a DsaPipes, max_ctx: usize, topk: usize, m: usize, num_spli
     push_lin(&d.ikw, m, out);
     out.push(Item::Dispatch(&d.kv_write, &d.kv_write_pc, m as u32));
     if m <= DSA_SCORE_STRIP_M {
-        out.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(max_ctx, 128), m as u32, true));
+        if m >= 16 {
+            if let Some(tiled) = &d.idx_scores_tiled {
+                out.push(Item::Dispatch2(tiled, &d.idx_scores_pc, ceil_div(max_ctx, 32), ceil_div(m, 32), true));
+            } else {
+                out.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(max_ctx, 128), m as u32, true));
+            }
+        } else {
+            out.push(Item::Dispatch2(&d.idx_scores, &d.idx_scores_pc, ceil_div(max_ctx, 128), m as u32, true));
+        }
         out.push(Item::Dispatch(&d.topk, &d.topk_pc, m as u32));
     } else {
         for (s_idx, m_off) in (0..m).step_by(DSA_SCORE_STRIP_M).enumerate() {
             let m_cur = (m - m_off).min(DSA_SCORE_STRIP_M) as u32;
-            out.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(max_ctx, 128), m_cur, true));
+            if m_cur >= 16 {
+                if let Some(tiled) = &d.idx_scores_tiled {
+                    out.push(Item::Dispatch2(tiled, &d.idx_strip_pcs[s_idx], ceil_div(max_ctx, 32), ceil_div(m_cur as usize, 32), true));
+                } else {
+                    out.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(max_ctx, 128), m_cur, true));
+                }
+            } else {
+                out.push(Item::Dispatch2(&d.idx_scores, &d.idx_strip_pcs[s_idx], ceil_div(max_ctx, 128), m_cur, true));
+            }
             out.push(Item::Dispatch(&d.topk, &d.topk_strip_pcs[s_idx], m_cur));
         }
     }
@@ -3019,8 +3146,8 @@ fn push_moe<'a>(mp: &'a MoEPipes, cfg: &NemoChonkConfig, m: usize, out: &mut Vec
     } else {
         let max_tiles = (m * k).min(cfg.moe_num_experts + (m * k) / 16) as u32;
         out.push(Item::Dispatch(&mp.build_tiles, &mp.tiles_pc, 1));
-        out.push(Item::Dispatch2(&mp.w1_grp, &mp.w1_grp_pc, ceil_div(hid, 32), max_tiles, true));
-        out.push(Item::Dispatch2(&mp.w2_grp, &mp.w2_grp_pc, ceil_div(lat, 32), max_tiles, true));
+        out.push(Item::Dispatch2(&mp.w1_grp, &mp.w1_grp_pc, ceil_div(hid, 64), max_tiles, true));
+        out.push(Item::Dispatch2(&mp.w2_grp, &mp.w2_grp_pc, ceil_div(lat, 64), max_tiles, true));
     }
     out.push(Item::Dispatch(&mp.reduce_norm, &mp.reduce_pc, m as u32));
     push_lin(&mp.routed_up, m, out);
@@ -3055,6 +3182,11 @@ fn make_dsa_pipes_with_frame(
     )?;
     let kv_write_pc: [u8; 32] = *bytemuck::bytes_of(&[cfg.n_heads as i32, cfg.head_dim as i32, cfg.dsa_n_heads as i32, cfg.dsa_head_dim as i32, i32::from(cache.fp8_kv), cfg.dsa_norm_eps.to_bits() as i32, 0, 0]).first_chunk::<32>().unwrap();
     let idx_scores = compile_op(gpu, 18, &[frame, &ws.dsa_iq_fp8, &ws.dsa_iw_scaled, &cache.idx_cache, &ws.dsa_scores_u16], 16, 128)?;
+    let idx_scores_tiled = if cfg.dsa_n_heads == 4 && cfg.dsa_head_dim == 128 {
+        Some(compile_op(gpu, 30, &[frame, &ws.dsa_iq_fp8, &ws.dsa_iw_scaled, &cache.idx_cache, &ws.dsa_scores_u16], 16, 128)?)
+    } else {
+        None
+    };
     let idx_scores_pc: [u8; 16] = *bytemuck::bytes_of(&[cfg.dsa_n_heads as i32, cfg.dsa_head_dim as i32, 0, 0]).first_chunk::<16>().unwrap();
     let idx_strip_pcs: [[u8; 16]; 8] = std::array::from_fn(|s| {
         *bytemuck::bytes_of(&[cfg.dsa_n_heads as i32, cfg.dsa_head_dim as i32, (s * DSA_SCORE_STRIP_M) as i32, DSA_SCORE_STRIP_M as i32]).first_chunk::<16>().unwrap()
@@ -3074,7 +3206,7 @@ fn make_dsa_pipes_with_frame(
     // Placeholder `pre_read` (unused for MTP since MTP uses plain_add_rmsnorm)
     let pre_read = compile_op(gpu, 6, &[frame, &ws.mtp_res, &ws.dummy_bf16, &ws.dummy_bf16, &dsa.q_input_norm_w, &ws.dummy_bf16], 16, 256)?;
     let pre_pc = [0u8; 32];
-    Ok(DsaPipes { pre_read, pre_pc, wqkv, q_in_ln, q_in_ln_pc, iq, ikw, kv_write, kv_write_pc, idx_scores, idx_scores_pc, idx_strip_pcs, topk, topk_pc, topk_strip_pcs, mqa, mqa_pc, mqa_merge, mqa_merge_pc, wo, seed_syn, seed_syn_pc })
+    Ok(DsaPipes { pre_read, pre_pc, wqkv, q_in_ln, q_in_ln_pc, iq, ikw, kv_write, kv_write_pc, idx_scores, idx_scores_tiled, idx_scores_pc, idx_strip_pcs, topk, topk_pc, topk_strip_pcs, mqa, mqa_pc, mqa_merge, mqa_merge_pc, wo, seed_syn, seed_syn_pc })
 }
 
 fn make_moe_pipes_with_frame(

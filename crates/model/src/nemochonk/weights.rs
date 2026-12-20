@@ -216,7 +216,7 @@ fn quantize_bf16_to_mxfp8_parallel(w_bytes: &[u8], rows: usize, cols: usize) -> 
     Ok((codes, scales))
 }
 
-fn quantize_bf16_qscale_parallel(
+pub(super) fn quantize_bf16_qscale_parallel(
     w_bytes: &[u8],
     qs_bytes: &[u8],
     rows: usize,
@@ -275,7 +275,7 @@ fn quantize_bf16_qscale_parallel(
                             }
                             return;
                         }
-                        let inv_s = f32::from_bits(((254 - exp as u32) & 0xFF) << 23);
+                        let inv_s = 1.0f32 / f32::from_bits(s_bits);
                         row_s[g] = exp;
                         let base = g * 32;
                         for j in 0..32 {
@@ -306,7 +306,7 @@ fn load_linear_maybe_mxfp8(
     let w_name = format!("{prefix}.weight");
     let qs_name = format!("{prefix}.qscale_weight");
     let w_bytes = st.get(&w_name, Dtype::Bf16, &[rows, cols])?;
-    if st.has(&qs_name) && cols.is_multiple_of(32) {
+    if auto_quant_mxfp8 && st.has(&qs_name) && cols.is_multiple_of(32) {
         let qs_bytes = st.get(&qs_name, Dtype::F32, &[rows, cols / 32])?;
         let (codes, scales) = quantize_bf16_qscale_parallel(w_bytes, qs_bytes, rows, cols)?;
         let c_buf = alloc_from_slice(gpu, &codes, total)?;
@@ -332,7 +332,7 @@ fn load_stacked_linear_maybe_mxfp8(
 ) -> Result<LinearWeight> {
     let all_have_qscale = parts.iter().all(|(p, _)| st.has(&format!("{p}.qscale_weight")));
     let total_rows: usize = parts.iter().map(|(_, r)| *r).sum();
-    if all_have_qscale && cols.is_multiple_of(32) {
+    if auto_quant_mxfp8 && all_have_qscale && cols.is_multiple_of(32) {
         let c_sz = ((total_rows * cols).max(16) as u64 + 15) & !15;
         let s_sz = ((total_rows * (cols / 32)).max(16) as u64 + 15) & !15;
         let c_buf = gpu.alloc(c_sz)?;
@@ -418,7 +418,7 @@ fn load_dsa(
             (&wv_p, cfg.n_kv_heads * cfg.head_dim),
         ],
         cfg.dim,
-        false,
+        fp8_weights,
         total,
     )?;
     let wo = load_linear_maybe_mxfp8(

@@ -218,7 +218,7 @@ fn op_clamped_relu2_and_layernorm_match_cpu() -> Result<()> {
 #[test]
 fn op_mxfp8_and_bf16_gemm_mpp_and_simd_match_cpu() -> Result<()> {
     let Some(gpu) = maybe_gpu() else { return Ok(()); };
-    let (m, n, k) = (37usize, 48usize, 64usize);
+    let (m, n, k) = (72usize, 80usize, 64usize);
     let mut rng = 0xCAFE_BABEu32;
     let mut rnd = || -> f32 {
         rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -226,7 +226,10 @@ fn op_mxfp8_and_bf16_gemm_mpp_and_simd_match_cpu() -> Result<()> {
     };
     let x_f: Vec<f32> = (0..m * k).map(|_| rnd()).collect();
     let w_f: Vec<f32> = (0..n * k).map(|_| rnd()).collect();
-    let qs_f: Vec<f32> = (0..n * (k / 32)).map(|_| 0.0625f32).collect();
+    let pow2_scales = [0.03125f32, 0.0625f32, 0.125f32, 0.25f32];
+    let qs_f: Vec<f32> = (0..n * (k / 32))
+        .map(|i| pow2_scales[(i * 3 + i / (k / 32)) % pow2_scales.len()])
+        .collect();
     let w_b = bf16_bytes(&w_f);
     let qs_b: Vec<u8> = bytemuck::cast_slice(&qs_f).to_vec();
     let (codes, scales) = quantize_bf16_qscale_to_mxfp8_cpu(&w_b, &qs_b, n, k)?;
@@ -255,8 +258,8 @@ fn op_mxfp8_and_bf16_gemm_mpp_and_simd_match_cpu() -> Result<()> {
 
     for mpp in [0, 1] {
         let d_of = alloc_nan_f32(&gpu, m * n)?;
-        let pipe = compile_op_mpp_strict(&gpu, 10, &[&frame, &d_x, &d_wc, &d_ws, &d_ob, &d_of], 16, 128, mpp)?;
-        gpu.run_items(&[Item::Dispatch2(&pipe, &pc, ceil_div(n, 32), ceil_div(m, 32), true)], 1)?;
+        let pipe = compile_op_mpp_strict(&gpu, 10, &[&frame, &d_x, &d_wc, &d_ws, &d_ob, &d_of], 16, 256, mpp)?;
+        gpu.run_items(&[Item::Dispatch2(&pipe, &pc, ceil_div(n, 64), ceil_div(m, 64), true)], 1)?;
         let got = read_f32(&gpu, &d_of, m * n)?;
         let err = max_abs_diff(&got, &want);
         assert!(err <= 1e-3, "mxfp8 gemm mpp={mpp} err={err}");
@@ -543,6 +546,120 @@ fn op_dsa_fp8_indexer_topk_and_sparse_mqa_match_cpu() -> Result<()> {
 }
 
 #[test]
+fn op_dsa_tiled_indexer_m32_matches_op18_and_cpu() -> Result<()> {
+    let Some(gpu) = maybe_gpu() else { return Ok(()); };
+    let (seq, m, base_pos, topk, dsa_h, dsa_hd) = (320usize, 32usize, 288usize, 64usize, 4usize, 128usize);
+    let mut rng = 0x1357_2468u32;
+    let mut rnd = || -> f32 {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let mut idx_packed = vec![0u8; seq * (dsa_hd + 4)];
+    for s in 0..seq {
+        let ik: Vec<f32> = (0..dsa_hd).map(|_| rnd() * 0.5).collect();
+        let ip = cpu_pack_dsa_indexer_key_row(&ik);
+        idx_packed[s * (dsa_hd + 4)..(s + 1) * (dsa_hd + 4)].copy_from_slice(&ip);
+    }
+    let iq_raw: Vec<u8> = (0..m * dsa_h * dsa_hd).map(|_| f32_to_e4m3_rtne(rnd())).collect();
+    // Signed head weights exercise cancellation across heads (regression for M2).
+    let iw_s: Vec<f32> = (0..m * dsa_h).map(|_| rnd() * 0.5).collect();
+
+    let frame = make_frame(&gpu, NcFrame {
+        base_pos: base_pos as i32,
+        num_tokens: m as i32,
+        tok_slot: 0,
+        save_ckpts: 0,
+        topk: topk as i32,
+        max_seq_kv: seq as i32,
+        num_splits: 1,
+        pad0: 0,
+    })?;
+    let d_idx = upload(&gpu, &idx_packed)?;
+    let d_iq = upload(&gpu, &iq_raw)?;
+    let d_iw = upload(&gpu, bytemuck::cast_slice(&iw_s))?;
+    let d_sc18 = alloc_zeroed(&gpu, (m * seq * 2) as u64)?;
+    let d_sc30 = alloc_zeroed(&gpu, (m * seq * 2) as u64)?;
+
+    let p18 = compile_op(&gpu, 18, &[&frame, &d_iq, &d_iw, &d_idx, &d_sc18], 16, 128)?;
+    let p30 = compile_op(&gpu, 30, &[&frame, &d_iq, &d_iw, &d_idx, &d_sc30], 16, 128)?;
+    let pc: [u8; 16] = *bytemuck::bytes_of(&[dsa_h as i32, dsa_hd as i32, 0, 0]).first_chunk::<16>().unwrap();
+
+    gpu.run_items(&[
+        Item::Dispatch2(&p18, &pc, ceil_div(seq, 128), m as u32, true),
+        Item::Dispatch2(&p30, &pc, ceil_div(seq, 32), ceil_div(m, 32), true),
+    ], 1)?;
+
+    let mut sc18_b = vec![0u8; m * seq * 2];
+    let mut sc30_b = vec![0u8; m * seq * 2];
+    gpu.read_buf_at(&d_sc18, 0, &mut sc18_b)?;
+    gpu.read_buf_at(&d_sc30, 0, &mut sc30_b)?;
+    let sc18: &[u16] = bytemuck::cast_slice(&sc18_b);
+    let sc30: &[u16] = bytemuck::cast_slice(&sc30_b);
+    for q in 0..m {
+        let mc = base_pos + q;
+        for s in 0..seq {
+            let a = sc18[q * seq + s];
+            let b = sc30[q * seq + s];
+            if s > mc {
+                assert_eq!(b, 0x007Fu16, "OP 30 non-causal sentinel mismatch at q={q} s={s}");
+            } else {
+                let diff = a.abs_diff(b);
+                assert!(diff <= 2, "OP 30 vs OP 18 mismatch at q={q} s={s}: op18={a:#x} op30={b:#x} diff={diff}");
+            }
+        }
+    }
+    // Verify nonzero strip offset (m_offset=8, m_strip=20 -> partial tail tile).
+    let d_sc18s = alloc_zeroed(&gpu, (20 * seq * 2) as u64)?;
+    let d_sc30s = alloc_zeroed(&gpu, (20 * seq * 2) as u64)?;
+    let p18s = compile_op(&gpu, 18, &[&frame, &d_iq, &d_iw, &d_idx, &d_sc18s], 16, 128)?;
+    let p30s = compile_op(&gpu, 30, &[&frame, &d_iq, &d_iw, &d_idx, &d_sc30s], 16, 128)?;
+    let pcs: [u8; 16] = *bytemuck::bytes_of(&[dsa_h as i32, dsa_hd as i32, 8, 20]).first_chunk::<16>().unwrap();
+    gpu.run_items(&[
+        Item::Dispatch2(&p18s, &pcs, ceil_div(seq, 128), 20, true),
+        Item::Dispatch2(&p30s, &pcs, ceil_div(seq, 32), 1, true),
+    ], 1)?;
+    let mut a_b = vec![0u8; 20 * seq * 2];
+    let mut b_b = vec![0u8; 20 * seq * 2];
+    gpu.read_buf_at(&d_sc18s, 0, &mut a_b)?;
+    gpu.read_buf_at(&d_sc30s, 0, &mut b_b)?;
+    let a_s: &[u16] = bytemuck::cast_slice(&a_b);
+    let b_s: &[u16] = bytemuck::cast_slice(&b_b);
+    for q in 0..20 {
+        for s in 0..seq {
+            if s > base_pos + 8 + q {
+                assert_eq!(b_s[q * seq + s], 0x007Fu16);
+            } else {
+                assert!(a_s[q * seq + s].abs_diff(b_s[q * seq + s]) <= 2);
+            }
+        }
+    }
+    // Verify downstream OP 19 top-k matches on the partial-strip scores too (M2).
+    // OP 19 writes rows [m_offset .. m_offset + m_strip) into topk_out.
+    let d_tk18 = alloc_zeroed(&gpu, (m * topk * 4) as u64)?;
+    let d_tk30 = alloc_zeroed(&gpu, (m * topk * 4) as u64)?;
+    let p_tk18 = compile_op(&gpu, 19, &[&frame, &d_sc18s, &d_tk18], 16, 256)?;
+    let p_tk30 = compile_op(&gpu, 19, &[&frame, &d_sc30s, &d_tk30], 16, 256)?;
+    let pc_tk: [u8; 16] = *bytemuck::bytes_of(&[8i32, 20i32, 0, 0]).first_chunk::<16>().unwrap();
+    gpu.run_items(&[
+        Item::Dispatch(&p_tk18, &pc_tk, 20),
+        Item::Dispatch(&p_tk30, &pc_tk, 20),
+    ], 1)?;
+    let tk18 = read_i32(&gpu, &d_tk18, m * topk)?;
+    let tk30 = read_i32(&gpu, &d_tk30, m * topk)?;
+    // Near-ties within 2 ordered BF16 codes can swap only boundary-tied keys;
+    // verify high overlap and valid causal indices across all 20 queries.
+    for q in 0..20 {
+        let off = (8 + q) * topk;
+        let s18: std::collections::BTreeSet<i32> = tk18[off..off + topk].iter().copied().collect();
+        let s30: std::collections::BTreeSet<i32> = tk30[off..off + topk].iter().copied().collect();
+        let overlap = s18.intersection(&s30).count();
+        assert!(overlap >= topk - 2, "OP 30 topk diverged at q={q}: overlap={overlap}/{topk}");
+        assert!(s30.iter().all(|&i| i >= 0 && i <= (base_pos + 8 + q) as i32));
+    }
+    Ok(())
+}
+
+#[test]
 fn op_latent_mxfp4_moe_router_decode_and_grouped_match_cpu() -> Result<()> {
     let Some(gpu) = maybe_gpu() else { return Ok(()); };
     let (m, n_exp, lat, hid, k) = (2usize, 8usize, 64usize, 64usize, 3usize);
@@ -670,8 +787,8 @@ fn op_latent_mxfp4_moe_router_decode_and_grouped_match_cpu() -> Result<()> {
     let pc_bt: [u8; 16] = *bytemuck::bytes_of(&[n_exp as i32, k as i32, 0, 0]).first_chunk::<16>().unwrap();
     gpu.run_items(&[
         Item::Dispatch(&p_bt, &pc_bt, 1),
-        Item::Dispatch2(&p_w1g, &pc_w1, ceil_div(hid, 32), (m * k + n_exp) as u32, true),
-        Item::Dispatch2(&p_w2g, &pc_w2, ceil_div(lat, 32), (m * k + n_exp) as u32, true),
+        Item::Dispatch2(&p_w1g, &pc_w1, ceil_div(hid, 64), (m * k + n_exp) as u32, true),
+        Item::Dispatch2(&p_w2g, &pc_w2, ceil_div(lat, 64), (m * k + n_exp) as u32, true),
         Item::Dispatch(&p_red_g, &pc_red, m as u32),
     ], 1)?;
     let got_g = read_bf16_as_f32(&gpu, &d_out_g, m * lat)?;
@@ -710,8 +827,8 @@ fn op_latent_mxfp4_moe_router_decode_and_grouped_match_cpu() -> Result<()> {
         Item::Dispatch2(&p8_w2d, &pc_w2, ceil_div(lat, 32), (m8 * k) as u32, true),
         Item::Dispatch(&p8_red_d, &pc_red, m8 as u32),
         Item::Dispatch(&p8_bt, &pc_bt, 1),
-        Item::Dispatch2(&p8_w1g, &pc_w1, ceil_div(hid, 32), (m8 * k + n_exp) as u32, true),
-        Item::Dispatch2(&p8_w2g, &pc_w2, ceil_div(lat, 32), (m8 * k + n_exp) as u32, true),
+        Item::Dispatch2(&p8_w1g, &pc_w1, ceil_div(hid, 64), (m8 * k + n_exp) as u32, true),
+        Item::Dispatch2(&p8_w2g, &pc_w2, ceil_div(lat, 64), (m8 * k + n_exp) as u32, true),
         Item::Dispatch(&p8_red_g, &pc_red, m8 as u32),
     ], 1)?;
     let got8_d = read_bf16_as_f32(&gpu, &d_out8_d, m8 * lat)?;
@@ -957,5 +1074,223 @@ fn e2e_toy_ctx_boundary_and_prime_prefix_partial_hit() -> Result<()> {
     let rev = eng.eval_logits_batch(&[b, a])?;
     assert!(max_abs_diff(&fwd[0], &rev[1]) <= 1e-4);
     assert!(max_abs_diff(&fwd[1], &rev[0]) <= 1e-4);
+    Ok(())
+}
+
+#[test]
+fn mxfp8_qscale_exp254_and_scaled_fma_overflow_and_14bit_spread_are_exact() -> Result<()> {
+    // L1: max accepted exponent 254 (2^127) must produce reciprocal 2^-127, not 0.0.
+    let w_val = f32::from_bits(254u32 << 23); // 2^127 (exact in BF16)
+    let w_b = bf16_bytes(&vec![w_val; 32]);
+    let qs_b: Vec<u8> = bytemuck::cast_slice(&[w_val]).to_vec();
+    let (codes_ref, scales_ref) = quantize_bf16_qscale_to_mxfp8_cpu(&w_b, &qs_b, 1, 32)?;
+    let (codes_par, scales_par) = weights::quantize_bf16_qscale_parallel(&w_b, &qs_b, 1, 32)?;
+    assert_eq!(scales_ref[0], 254);
+    assert_eq!(scales_par[0], 254);
+    assert_eq!(e4m3_to_f32(codes_ref[0]), 1.0, "exp=254 CPU ref encoded 2^127 as {}", e4m3_to_f32(codes_ref[0]));
+    assert_eq!(e4m3_to_f32(codes_par[0]), 1.0, "exp=254 par encoded 2^127 as {}", e4m3_to_f32(codes_par[0]));
+
+    let Some(gpu) = maybe_gpu() else { return Ok(()); };
+    let (m, n, k) = (16usize, 16usize, 32usize);
+    let frame = make_frame(&gpu, NcFrame { base_pos: 0, num_tokens: m as i32, tok_slot: 0, save_ckpts: 0, topk: 0, max_seq_kv: 0, num_splits: 1, pad0: 0 })?;
+    let pc: [u8; 16] = *bytemuck::bytes_of(&[n as i32, k as i32, 1i32, 0i32]).first_chunk::<16>().unwrap();
+
+    // M1 overflow-safe nc_apply_scaled_fma: dw=2^120, sa=2^8, dp=2^-9 -> exact finite 2^119
+    // (naive dw * sa overflows to +inf).
+    let mut x_ovf = vec![0.0f32; m * k];
+    x_ovf[0] = 2.0f32.powi(8);
+    let mut wc_ovf = vec![0u8; n * k];
+    wc_ovf[0] = f32_to_e4m3_rtne(2.0f32.powi(-9));
+    let ws_ovf = vec![247u8; n * (k / 32)]; // 2^(247-127) = 2^120
+    let d_xo = upload(&gpu, &bf16_bytes(&x_ovf))?;
+    let d_wco = upload(&gpu, &wc_ovf)?;
+    let d_wso = upload(&gpu, &ws_ovf)?;
+    let d_obo = alloc_nan_bf16(&gpu, m * n)?;
+    let d_ofo = alloc_nan_f32(&gpu, m * n)?;
+    let p_ovf = compile_op(&gpu, 10, &[&frame, &d_xo, &d_wco, &d_wso, &d_obo, &d_ofo], 16, 256)?;
+    gpu.run_items(&[Item::Dispatch2(&p_ovf, &pc, 1, 1, true)], 1)?;
+    let got_o = read_f32(&gpu, &d_ofo, m * n)?;
+    let want_o = 2.0f32.powi(119);
+    assert!(got_o[0].is_finite() && got_o[0] == want_o, "OP 10 dw*sa overflowed: got {} want {want_o}", got_o[0]);
+
+    // M1 14-bit exponent spread: block [1.0, 2^-14] with weight selecting only 2^-14 -> exact 2^-14.
+    let mut x_f = vec![0.0f32; m * k];
+    x_f[0] = 1.0;
+    x_f[1] = 2.0f32.powi(-14);
+    let mut w_codes = vec![0u8; n * k];
+    w_codes[1] = f32_to_e4m3_rtne(1.0);
+    let w_scales = vec![127u8; n * (k / 32)];
+    let d_x = upload(&gpu, &bf16_bytes(&x_f))?;
+    let d_wc = upload(&gpu, &w_codes)?;
+    let d_ws = upload(&gpu, &w_scales)?;
+    let d_ob = alloc_nan_bf16(&gpu, m * n)?;
+    let d_of = alloc_nan_f32(&gpu, m * n)?;
+    let p10 = compile_op(&gpu, 10, &[&frame, &d_x, &d_wc, &d_ws, &d_ob, &d_of], 16, 256)?;
+    gpu.run_items(&[Item::Dispatch2(&p10, &pc, 1, 1, true)], 1)?;
+    let got = read_f32(&gpu, &d_of, m * n)?;
+    assert_eq!(got[0], 2.0f32.powi(-14), "OP 10 lost precision across 14-bit spread: got {}", got[0]);
+    Ok(())
+}
+
+#[test]
+fn op_moe_grouped_deterministic_17_and_18_pairs() -> Result<()> {
+    let Some(gpu) = maybe_gpu() else { return Ok(()); };
+    let (n_exp, out_dim, in_dim, top_k) = (16usize, 80usize, 96usize, 2usize);
+    let clamp_scale = 16.0f32;
+    let mut rng = 0x2468_1357u32;
+    let mut rnd = || -> f32 {
+        rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+        ((rng >> 8) as f32 / (1u32 << 24) as f32) * 2.0 - 1.0
+    };
+    let weights: Vec<u8> = (0..n_exp * out_dim * (in_dim / 2))
+        .map(|i| ((i * 73 + 19) & 0xFF) as u8)
+        .collect();
+    let scales: Vec<u8> = (0..n_exp * out_dim * (in_dim / 32))
+        .map(|i| (124 + (i % 4)) as u8)
+        .collect();
+    let d_w = upload(&gpu, &weights)?;
+    let d_s = upload(&gpu, &scales)?;
+
+    for target_count in [17usize, 18usize] {
+        // Interleave expert 3 across token pairs (with other experts mixed in)
+        // so tile 0 has 16 pairs and tile 1 has valid_m == 1 or 2.
+        let n_tokens = 24usize;
+        let total_pairs = n_tokens * top_k;
+        let mut top_ids = vec![0i32; total_pairs];
+        let mut assigned = 0usize;
+        for pid in 0..total_pairs {
+            if pid % 2 == 1 && assigned < target_count {
+                top_ids[pid] = 3;
+                assigned += 1;
+            } else {
+                let other = ((pid * 5 + 1) % n_exp) as i32;
+                top_ids[pid] = if other == 3 { 4 } else { other };
+            }
+        }
+        assert_eq!(assigned, target_count);
+
+        let inp_w1: Vec<f32> = (0..n_tokens * in_dim).map(|_| rnd()).collect();
+        let inp_w2: Vec<f32> = (0..total_pairs * in_dim).map(|_| rnd()).collect();
+        let frame = make_frame(
+            &gpu,
+            NcFrame {
+                base_pos: 0,
+                num_tokens: n_tokens as i32,
+                tok_slot: 0,
+                save_ckpts: 0,
+                topk: 0,
+                max_seq_kv: 0,
+                num_splits: 1,
+                pad0: 0,
+            },
+        )?;
+        let d_ids = upload(&gpu, bytemuck::cast_slice(&top_ids))?;
+        let d_eoff = alloc_zeroed(&gpu, ((n_exp + 1) * 4) as u64)?;
+        let d_sp = alloc_zeroed(&gpu, (total_pairs * 4) as u64)?;
+        let max_tiles = total_pairs + n_exp;
+        let d_tm = alloc_zeroed(&gpu, (max_tiles * 8) as u64)?;
+        let d_nt = alloc_zeroed(&gpu, 16)?;
+        let p28 = compile_op(&gpu, 28, &[&frame, &d_ids, &d_eoff, &d_sp, &d_tm, &d_nt], 16, 256)?;
+        let pc28: [u8; 16] = *bytemuck::bytes_of(&[n_exp as i32, top_k as i32, 0, 0]).first_chunk::<16>().unwrap();
+
+        for (is_w1, inp) in [(1i32, &inp_w1), (0i32, &inp_w2)] {
+            let d_inp = upload(&gpu, bytemuck::cast_slice(inp))?;
+            let d_out = alloc_nan_f32(&gpu, total_pairs * out_dim)?;
+            let p26 = compile_op(
+                &gpu,
+                26,
+                &[&frame, &d_inp, &d_w, &d_s, &d_sp, &d_eoff, &d_tm, &d_nt, &d_out],
+                32,
+                128,
+            )?;
+            let pc26: [u8; 32] = *bytemuck::bytes_of(&[
+                top_k as i32,
+                out_dim as i32,
+                in_dim as i32,
+                is_w1,
+                clamp_scale.to_bits() as i32,
+                0,
+                0,
+                0,
+            ])
+            .first_chunk::<32>()
+            .unwrap();
+
+            // CPU reference
+            let mut want = vec![0.0f32; total_pairs * out_dim];
+            for pid in 0..total_pairs {
+                let eid = top_ids[pid] as usize;
+                let act_row = if is_w1 != 0 { pid / top_k } else { pid };
+                for r in 0..out_dim {
+                    let mut acc = 0.0f32;
+                    for c in 0..in_dim {
+                        let b = weights[(eid * out_dim + r) * (in_dim / 2) + c / 2];
+                        let nib = if c % 2 == 0 { b & 0xF } else { b >> 4 };
+                        let sc = ue8m0_to_f32(scales[(eid * out_dim + r) * (in_dim / 32) + c / 32]);
+                        acc += mxfp4_e2m1_to_f32(nib) * sc * inp[act_row * in_dim + c];
+                    }
+                    want[pid * out_dim + r] = if is_w1 != 0 {
+                        cpu_clamped_relu2(acc, clamp_scale)
+                    } else {
+                        acc
+                    };
+                }
+            }
+
+            let mut ref_bits: Option<Vec<u32>> = None;
+            for run in 0..10 {
+                gpu.run_items(
+                    &[
+                        Item::Dispatch(&p28, &pc28, 1),
+                        Item::Dispatch2(&p26, &pc26, ceil_div(out_dim, 64), max_tiles as u32, true),
+                    ],
+                    1,
+                )?;
+                let eoff = read_i32(&gpu, &d_eoff, n_exp + 1)?;
+                let sp = read_i32(&gpu, &d_sp, total_pairs)?;
+                for e in 0..n_exp {
+                    let slice = &sp[eoff[e] as usize..eoff[e + 1] as usize];
+                    assert!(
+                        slice.windows(2).all(|w| w[0] < w[1]),
+                        "OP 28 sorted_pairs not strictly ascending for e={e} count={target_count} run={run}: {slice:?}"
+                    );
+                }
+                let got = read_f32(&gpu, &d_out, total_pairs * out_dim)?;
+                let (mut worst_err, mut worst_idx, mut worst_rel, mut worst_tol) = (0.0f32, 0usize, 0.0f32, 0.0f32);
+                let mut failed = false;
+                for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                    let e = (g - w).abs();
+                    // is_w1 rounds both c=bf16(scale*tanh) and out=bf16(c*c), so 1 BF16 ULP
+                    // near a midpoint gives ~1% relative step (e.g. 53.0 vs 53.5).
+                    let tol = if is_w1 != 0 { (1e-2f32).max(w.abs() * 0.02) } else { 1e-2f32 };
+                    if e > worst_err {
+                        worst_err = e;
+                        worst_idx = i;
+                        worst_rel = e / w.abs().max(1.0);
+                        worst_tol = tol;
+                    }
+                    if e > tol {
+                        failed = true;
+                    }
+                }
+                let wp = worst_idx / out_dim;
+                let wr = worst_idx % out_dim;
+                assert!(
+                    !failed,
+                    "OP 26 mismatch count={target_count} is_w1={is_w1} run={run}: max_err={worst_err} tol={worst_tol} rel={worst_rel} at pid={wp}(eid={}) r={wr} got={} want={}",
+                    top_ids[wp], got[worst_idx], want[worst_idx]
+                );
+                let bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
+                if let Some(ref first) = ref_bits {
+                    assert_eq!(
+                        &bits, first,
+                        "OP 26 nondeterministic across runs count={target_count} is_w1={is_w1} run={run}"
+                    );
+                } else {
+                    ref_bits = Some(bits);
+                }
+            }
+        }
+    }
     Ok(())
 }

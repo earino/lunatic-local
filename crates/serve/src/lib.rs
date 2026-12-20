@@ -786,6 +786,11 @@ impl Engine {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
             if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
                 anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native NemoChonk Metal is single-GPU text only");
+                if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                    if let Ok(n) = raw.parse::<usize>() {
+                        anyhow::ensure!(n <= 1, "native NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                    }
+                }
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
                 let extra_stops = tok.extra_stops().to_vec();
                 let model_name = model

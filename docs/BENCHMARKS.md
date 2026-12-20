@@ -126,14 +126,14 @@ Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, 
 
 | Benchmark | Result | Notes |
 |---|---:|---|
-| Model load | **22.52–24.93 s** | `weights=51.93 GiB`, `total_alloc=52.89 GiB` @ 32K ctx / `53.51 GiB` @ 128K ctx |
-| `pp512` prefill | **649.7 tok/s** | median of 3 (`788.02 / 787.63 / 788.92 ms`), 3.19× vs `chunk=128` baseline (`203.4 tok/s`) |
-| `pp2048` prefill *(pre-final sweep)* | **561.6 tok/s** | median of 3 (`3,646.76 / 3,646.76 / 3,644.11 ms`) |
-| `pp4096` prefill *(pre-final sweep)* | **495.4 tok/s** | median of 3 (`8,024.39 / 8,267.24 / 8,481.23 ms`) |
-| `tg256` MTP d3 | **43.7 tok/s** | median of 3 (`45.0 / 43.7 / 43.7`), `1.97 tok/verify` (`125/240`), `draft=6.86 ms/rnd`, `verify=38.40 ms/rnd` (+20.7% vs plain) |
-| `tg256` plain `M=1` | **36.2 tok/s** | 100% token-exact 256-token SHA-256 parity (`08bc1c7e48dc00dd...`) vs recorded MTP (prior sweep also matched `NO_RECORD=1` & `MPP=0`) |
-| Agentic warm TTFT *(pre-final sweep, 4K → 64K)* | **181.5–188.7 ms** | `99.7–100.0%` prefix-cache hit (`45.8×` @ 4K, `200.7×` @ 16K, `455.8×` @ 32K, `965.1×` @ 64K vs cold `182.1 s`) |
-| NIAH `32,768` / `65,551` tokens | **exact pass** | `"73918426"` recalled verbatim (`76.3 s` TTFT @ 32K final build; `158.7 s` @ 64K pre-final sweep, `--ctx 131072`) |
+| Model load | **19.60–25.29 s** | `36.08 s` on cold 64K NIAH; `weights=51.93 GiB`, `total_alloc=52.89 GiB` @ 32K ctx / `53.51 GiB` @ 128K ctx (`info`: `53.52 GiB`) |
+| `pp512` prefill | **701.9 tok/s** | median of 3 (`729.33 / 730.62 / 729.48 ms`), 3.45× vs `chunk=128` baseline (`203.4 tok/s`) |
+| `pp2048` prefill | **597.9 tok/s** | median of 3 (`3,425.35 / 3,426.32 / 3,425.42 ms`) |
+| `pp4096` prefill | **535.7 tok/s** | median of 3 (`7,578.52 / 7,646.16 / 7,958.87 ms`, peak `540.5 tok/s`) |
+| `tg256` adaptive MTP | **39.9 tok/s** | median of 3 (`39.9 / 39.9 / 40.2`), `1.74 tok/verify` (`108/197`, `146` rounds), `draft=4.99 ms/rnd`, `verify=38.72 ms/rnd` (+10.2% vs plain) |
+| `tg256` plain `M=1` | **36.2 tok/s** | 100% token-exact 256-token SHA-256 parity (`a10b7f683ca09f96...`) across `recorded`, `plain M=1`, `NO_RECORD=1`, `MPP=0`, and `MPP=1` |
+| Agentic warm TTFT (4K → 64K) | **204.3–217.5 ms** | `99.7–100.0%` prefix-cache hit (`38.1×` @ 4K, `165.3×` @ 16K, `342.1×` @ 32K, `753.3×` @ 64K; cold `402.8 tok/s` / `162.6 s` @ 64K) |
+| NIAH `32,768` / `65,536` tokens | **exact pass** | `"73918426"` recalled verbatim (`71.0 s` TTFT @ 32K, `141.3 s` TTFT @ 64K, `--ctx 131072`) |
 
 Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
 
