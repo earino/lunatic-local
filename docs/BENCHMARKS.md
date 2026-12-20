@@ -229,6 +229,23 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 
 ---
 
+## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
+
+Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock `575 W`], driver `595.112.07`, `CUDA 13.1`, contract destroyed after artifact retrieval) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). Full tables, A/Bs and saved artifacts in [`docs/superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md`](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json), and [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md).
+
+| Workload / Metric (`RTX 5090`, `550 W`, `NVFP4` + `DFlash-2`) | `lunatic-local` CUDA | Notes |
+|---|---:|---|
+| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.5 tok/s`** (`1.027 s`, best **`523`**) | Tree-verified DFlash-2; `24/24` identical greedy replies vs `--no-draft` |
+| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.8 tok/s`** (`1.971 s`, best **`265`**) | `+33%` vs linear verification |
+| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.2 tok/s`** (`0.705 s`, best **`820`**) | Suffix `BurstEdit` + DFlash-2 |
+| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
+| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`10,703`** (`512`) · **`12,760`** (`2K`) · **`12,035`** (`8K`) · **`10,288`** (`32K`) · **`6,616 tok/s`** (`128K`, `19.8 s`) | auto FP16 Global KV (`+98%` `128K` vs `Q8`) |
+| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`83.9 ms`** `512` · **`196.1 ms`** `2K` · **`694.8 ms`** `8K` · **`3,058 ms`** `32K` (`10,225 tok/s`) · **`18.48 s`** `128K` (`6,751 tok/s`) | `307–404 tok/s` decode |
+| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`42.5 ms` TTFT** · **`459.6 tok/s` decode** | 4 SWA `PrefixSlot`s |
+| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Fits 32 GB RTX 5090 |
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
 
 Measured on NVIDIA GeForce RTX 5090 (32 GB GDDR7 @ 1,792 GB/s, CC `12.0` / `sm_120a`, 575W power limit,

@@ -321,7 +321,7 @@ LF_DEV void gl_store_kv128(uint32_t* head_dst, float val, int tid, int wid, int 
 // 1. Embedding lookup + unweighted RMSNorm (`pre_eps`) -> `h[M, dim]`, then `blk.0.attn_norm` (`pre_norm_w`, `pre_eps`)
 // -> `out_bf16` + `Q8_1_16` (`out_q8`, `out_ds`).
 // `grid = [M, 1, 1], block = [256, 1, 1]` (or 512).
-extern "C" __global__ __launch_bounds__(512, 3) void gl_embed_unweighted_rmsnorm_prenorm_q8(const __grid_constant__ GlimmerElemArgs a) {
+extern "C" __global__ __launch_bounds__(512, 2) void gl_embed_unweighted_rmsnorm_prenorm_q8(const __grid_constant__ GlimmerElemArgs a) {
     lf_pdl_wait();
     __shared__ float sm0[16];
     __shared__ float sm1[16];
@@ -337,6 +337,55 @@ extern "C" __global__ __launch_bounds__(512, 3) void gl_embed_unweighted_rmsnorm
     int tok = a.tokens[row];
     const bf16_t* erow = a.embed_w + (int64_t)tok * a.dim;
     float* hrow = a.h + (int64_t)row * a.dim;
+
+    if (bdim == 512 && a.dim <= 8192 && (a.dim & 7) == 0) {
+        __shared__ __align__(16) bf16_t s_row[8192];
+        int n8 = a.dim >> 3;
+        const uint4* erow8 = (const uint4*)erow;
+        for (int base = tid; base < n8; base += 1024) {
+            int b1 = base + 512;
+            uint4 u0 = __ldg(erow8 + base);
+            uint4 u1 = (b1 < n8) ? __ldg(erow8 + b1) : make_uint4(0u, 0u, 0u, 0u);
+            ((uint4*)s_row)[base] = u0;
+            if (b1 < n8) ((uint4*)s_row)[b1] = u1;
+        }
+        __syncthreads();
+        float ss_e = 0.f;
+        for (int i = tid; i < a.dim; i += bdim) {
+            float v = lf_bf(s_row[i]);
+            ss_e += v * v;
+        }
+        ss_e = lf_warp_sum(ss_e);
+        if (lane == 0) sm0[wid] = ss_e;
+        __syncthreads();
+        float tot_e = 0.f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot_e += sm0[w];
+        float sc_e = rsqrtf(tot_e / (float)a.dim + a.pre_eps);
+        float ss_h = 0.f;
+        for (int i = tid; i < a.dim; i += bdim) {
+            float hv = lf_bf(s_row[i]) * sc_e;
+            hrow[i] = hv;
+            ss_h += hv * hv;
+        }
+        ss_h = lf_warp_sum(ss_h);
+        if (lane == 0) sm1[wid] = ss_h;
+        __syncthreads();
+        float tot_h = 0.f;
+#pragma unroll
+        for (int w = 0; w < 16; ++w) tot_h += sm1[w];
+        float sc_h = rsqrtf(tot_h / (float)a.dim + a.pre_eps);
+        int n_b32 = a.dim >> 5;
+        int64_t r_elem = (int64_t)row * a.dim;
+        int64_t r_ds = (int64_t)row * (a.dim >> 4);
+        for (int b32 = wid; b32 < n_b32; b32 += n_warps) {
+            int col = b32 * 32 + lane;
+            float v = hrow[col] * sc_h * __ldg(a.pre_norm_w + col);
+            gl_warp_store_bf16_q8(v, r_elem + b32 * 32, r_ds + b32 * 2, a.out_bf16, a.out_q8, a.out_ds);
+        }
+        lf_pdl_launch();
+        return;
+    }
 
     float ss_e = 0.f;
     for (int i = tid; i < a.dim; i += bdim) {
@@ -603,6 +652,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
     bool use_rope = (a.split_k_and_flags & 0x20000) != 0;
     bool fused = (a.split_k_and_flags & 0x40000) != 0;
     uint32_t pos = a.frame[0] + (uint32_t)tok;
+    uint32_t rope_pos = pos;
+    if (a.frame[2] != 0) {
+        rope_pos = a.frame[0] + (uint32_t)__popc(a.frame[3 + tok]) - 1u;
+    }
 
     int q_dim = a.n_head * 128;
     int kv_dim = a.n_kv * 128;
@@ -627,7 +680,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             out_q = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -658,7 +711,7 @@ extern "C" __global__ __launch_bounds__(128, 6) void gl_qk_norm_rope_kv(const __
             float x0 = sm_vec[pair * 2];
             float x1 = sm_vec[pair * 2 + 1];
             float freq = powf(a.rope_base, -(float)(pair * 2) * (1.f / 128.f));
-            float ang = (float)pos * freq;
+            float ang = (float)rope_pos * freq;
             float sn, cs;
             __sincosf(ang, &sn, &cs);
             k_rot = ((tid & 1) == 0) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
@@ -987,8 +1040,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
     int t = lane & 3;
     bool kv_q8 = (a.split_k_and_flags & 0x10000) != 0;
     int base_pos = (int)a.frame[0] + tok_base;
+    bool tree = a.frame[2] != 0;
+    int root = (int)a.frame[0];
 
-    int q_pos_min = base_pos;
+    int q_pos_min = tree ? root : base_pos;
     int q_pos_max = base_pos + n_toks - 1;
     int k_lo_all = (a.n_swa > 0 && q_pos_min + 1 > a.n_swa) ? (q_pos_min + 1 - a.n_swa) : 0;
     int k_hi_all = q_pos_max;
@@ -1028,6 +1083,8 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
 
     int q_pos_a = base_pos + (q_idx_a / group);
     int q_pos_b = base_pos + (q_idx_b / group);
+    uint32_t anc_a = (tree && q_idx_a < total_q) ? a.frame[3 + tok_base + (q_idx_a / group)] : 0u;
+    uint32_t anc_b = (tree && q_idx_b < total_q) ? a.frame[3 + tok_base + (q_idx_b / group)] : 0u;
     constexpr float LOG2E = 1.4426950408889634074f;
     constexpr float LN2 = 0.6931471805599453094f;
     float q_sc = a.kq_scale * LOG2E;
@@ -1127,7 +1184,10 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_attn_gqa16_tc_part_m16(c
                         int r = c >> 1;
                         int qpos = (r == 0) ? q_pos_a : q_pos_b;
                         bool qok = (r == 0) ? qv_a : qv_b;
-                        bool valid = qok && (kp <= k_hi) && (kp <= qpos) && (a.n_swa <= 0 || (qpos - kp < a.n_swa));
+                        uint32_t ancestors = (r == 0) ? anc_a : anc_b;
+                        int logical = tree ? (root + __popc(ancestors) - 1) : qpos;
+                        bool visible = tree ? (kp < root || (((ancestors >> ((kp - root) & 31)) & 1u) != 0u)) : (kp <= qpos);
+                        bool valid = qok && (kp <= k_hi) && visible && (a.n_swa <= 0 || (logical - kp < a.n_swa));
                         if (!valid) {
                             s[nt][c] = -FLT_MAX;
                         } else {
@@ -2416,6 +2476,7 @@ extern "C" __global__ __launch_bounds__(64, 8) void gl_logit_argmax_stage2(const
 extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_init_block(const __grid_constant__ GlimmerDf2Args a) {
     lf_pdl_wait();
     __shared__ float sm[8];
+    __shared__ __align__(16) bf16_t s_row[8192];
     int row = (int)blockIdx.x;
     int m = a.i0;
     int dim = a.i1;
@@ -2428,19 +2489,55 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_init_block(const __g
     const bf16_t* embed_w = (const bf16_t*)a.p1;
     float* hrow = ((float*)a.p2) + (int64_t)row * dim;
     const float* norm_w = (const float*)a.p3;
-    uint32_t tok = (row == 0) ? frame[1] : (uint32_t)a.i2;
-    const bf16_t* erow = embed_w + (int64_t)tok * dim;
-
-    float ss = 0.f;
-    for (int i = tid; i < dim; i += 256) {
-        float v = lf_bf(erow[i]);
-        hrow[i] = v;
-        ss += v * v;
+    const bf16_t* erow;
+    if (row == 0) {
+        uint32_t tok = frame[1];
+        erow = embed_w + (int64_t)tok * dim;
+    } else {
+        erow = (const bf16_t*)a.p7;
     }
-    ss = lf_warp_sum(ss);
-    if (lane == 0) sm[wid] = ss;
-    __syncthreads();
-    float sc = rsqrtf((sm[0]+sm[1]+sm[2]+sm[3]+sm[4]+sm[5]+sm[6]+sm[7]) / (float)dim + a.f0);
+
+    float sc;
+    if (dim <= 8192 && (dim & 7) == 0) {
+        int n8 = dim >> 3;
+        const uint4* erow8 = (const uint4*)erow;
+        int base = tid;
+        uint4 u0 = (base < n8) ? __ldg(erow8 + base) : make_uint4(0u, 0u, 0u, 0u);
+        int i1 = base + 256;
+        uint4 u1 = (i1 < n8) ? __ldg(erow8 + i1) : make_uint4(0u, 0u, 0u, 0u);
+        int i2 = base + 512;
+        uint4 u2 = (i2 < n8) ? __ldg(erow8 + i2) : make_uint4(0u, 0u, 0u, 0u);
+        int i3 = base + 768;
+        uint4 u3 = (i3 < n8) ? __ldg(erow8 + i3) : make_uint4(0u, 0u, 0u, 0u);
+        if (base < n8) ((uint4*)s_row)[base] = u0;
+        if (i1 < n8) ((uint4*)s_row)[i1] = u1;
+        if (i2 < n8) ((uint4*)s_row)[i2] = u2;
+        if (i3 < n8) ((uint4*)s_row)[i3] = u3;
+        __syncthreads();
+        float ss = 0.f;
+        for (int i = tid; i < dim; i += 256) {
+            float v = lf_bf(s_row[i]);
+            hrow[i] = v;
+            ss += v * v;
+        }
+        ss = lf_warp_sum(ss);
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        sc = rsqrtf(tot / (float)dim + a.f0);
+    } else {
+        float ss = 0.f;
+        for (int i = tid; i < dim; i += 256) {
+            float v = lf_bf(erow[i]);
+            hrow[i] = v;
+            ss += v * v;
+        }
+        ss = lf_warp_sum(ss);
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        float tot = sm[0] + sm[1] + sm[2] + sm[3] + sm[4] + sm[5] + sm[6] + sm[7];
+        sc = rsqrtf(tot / (float)dim + a.f0);
+    }
 
     int n_b32 = dim >> 5;
     int64_t r_elem = (int64_t)row * dim;
@@ -3567,6 +3664,124 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_selector_walk(const 
             }
             s_pred_tok = best_cand;
             out_block[1 + step] = (uint32_t)best_cand;
+        }
+        __syncthreads();
+    }
+    lf_pdl_launch();
+}
+
+// D7b. Tree-best-first selector (Glimmer 1.5 DFlash-2 tree verification):
+// p0 = frame (frame[1]=anchor), p1 = h_proj [steps, rank], p2 = pred_book [vocab, rank],
+// p3 = succ_book [vocab, rank], p4 = top_vals [steps, top_k], p5 = top_ids [steps, top_k],
+// p6 = out_toks [1 + steps] (row 0 = anchor), p7 = out_parent [steps] (parent of node i+1),
+// i0 = steps, i1 = rank (256), i2 = top_k, f0 = inverse temperature for path ranking.
+extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const __grid_constant__ GlimmerDf2Args a) {
+    lf_pdl_wait();
+    __shared__ float s_pred_h[256];
+    __shared__ float s_scores[16];
+    __shared__ int32_t s_pred_tok;
+    __shared__ uint32_t depth[16];
+    __shared__ float path_score[16];
+    __shared__ float cutoff[16];
+    __shared__ int best_col[16];
+    __shared__ float warp_val[8];
+    __shared__ int warp_idx[8];
+    float frontier = -FLT_MAX;
+
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    uint32_t steps = (uint32_t)a.i0;
+    uint32_t rank = (uint32_t)a.i1;
+    uint32_t K = (uint32_t)a.i2;
+    float inv_temp = a.f0;
+    const uint32_t* frame = (const uint32_t*)a.p0;
+    const float* h_proj = (const float*)a.p1;
+    const bf16_t* pred_book = (const bf16_t*)a.p2;
+    const bf16_t* succ_book = (const bf16_t*)a.p3;
+    const float* top_v = (const float*)a.p4;
+    const int32_t* top_i = (const int32_t*)a.p5;
+    uint32_t* out_toks = (uint32_t*)a.p6;
+    uint32_t* out_parent = (uint32_t*)a.p7;
+
+    if (tid == 0) {
+        int32_t anc = (int32_t)frame[1];
+        s_pred_tok = anc;
+        out_toks[0] = (uint32_t)anc;
+        depth[0] = 0;
+        path_score[0] = 0.f;
+    }
+    __syncthreads();
+
+    for (uint32_t node = 0; node < steps; ++node) {
+        uint32_t s = depth[node];
+        int32_t pred = s_pred_tok;
+        if ((uint32_t)tid < rank) {
+            float pv = lf_bf(__ldg(pred_book + (int64_t)pred * (int64_t)rank + tid));
+            float hv = h_proj[(int64_t)s * (int64_t)rank + tid];
+            s_pred_h[tid] = pv * hv;
+        }
+        __syncthreads();
+
+        for (int pass = 0; pass < 2; ++pass) {
+            uint32_t k = (uint32_t)(wid + pass * 8);
+            if (k < K) {
+                int32_t cand = top_i[(int64_t)s * (int64_t)K + k];
+                const uint4* sb = (const uint4*)(succ_book + (int64_t)cand * (int64_t)rank);
+                uint4 su = __ldg(sb + lane);
+                const bf16_t* sbp = (const bf16_t*)&su;
+                float dot = 0.f;
+                uint32_t r0 = (uint32_t)lane * 8u;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) dot = fmaf(s_pred_h[r0 + j], lf_bf(sbp[j]), dot);
+                dot = lf_warp_sum(dot);
+                if (lane == 0) s_scores[k] = top_v[(int64_t)s * (int64_t)K + k] + dot;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float bs = -FLT_MAX;
+            uint32_t bk = 0u;
+            for (uint32_t k = 0; k < K; ++k) {
+                if (s_scores[k] > bs) { bs = s_scores[k]; bk = k; }
+            }
+            best_col[node] = (int)bk;
+            float mass = 0.f;
+            for (uint32_t k = 0; k < K; ++k) mass += __expf((s_scores[k] - bs) * inv_temp);
+            cutoff[node] = path_score[node] - __logf(mass);
+        }
+        __syncthreads();
+
+        uint32_t k = (uint32_t)tid & 15u;
+        if ((uint32_t)(tid >> 4) == node && k < K) {
+            int bk = best_col[node];
+            frontier = cutoff[node] + (s_scores[k] - s_scores[bk]) * inv_temp;
+            if (!isfinite(frontier)) frontier = -FLT_MAX;
+        }
+        float value = frontier;
+        int win = tid;
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            float v = __shfl_down_sync(0xffffffffu, value, off);
+            int i = __shfl_down_sync(0xffffffffu, win, off);
+            if (v > value || (v == value && i < win)) { value = v; win = i; }
+        }
+        if (!lane) { warp_val[wid] = value; warp_idx[wid] = win; }
+        __syncthreads();
+        int w = 0;
+#pragma unroll
+        for (int i = 1; i < 8; ++i) if (warp_val[i] > warp_val[w]) w = i;
+        int edge = warp_idx[w];
+        if (tid == edge) {
+            int parent = edge >> 4;
+            uint32_t d = depth[parent];
+            s_pred_tok = top_i[(int64_t)d * (int64_t)K + k];
+            out_toks[1 + node] = (uint32_t)s_pred_tok;
+            out_parent[node] = (uint32_t)parent;
+            depth[1 + node] = d + 1;
+            path_score[1 + node] = frontier;
+            frontier = -FLT_MAX;
         }
         __syncthreads();
     }

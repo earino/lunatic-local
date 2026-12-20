@@ -484,7 +484,7 @@ impl GlimmerScratch {
         Ok(Self {
             max_rows,
             d_tokens: DeviceBuffer::alloc(ctx, (max_rows * 4 * GLIMMER_PF_RING_SLOTS).max(256))?,
-            d_frame: DeviceBuffer::alloc(ctx, 64 * GLIMMER_PF_RING_SLOTS)?,
+            d_frame: DeviceBuffer::alloc(ctx, 128 * GLIMMER_PF_RING_SLOTS)?,
             d_h: DeviceBuffer::alloc(ctx, (max_rows * h * 4).max(64))?,
             d_xn_bf16: DeviceBuffer::alloc(ctx, (max_rows * max_in_dim * 2).max(64))?,
             d_xn_q8: DeviceBuffer::alloc(ctx, (max_rows * max_in_dim).max(64))?,
@@ -617,10 +617,8 @@ impl GlimmerCuda {
         };
         let mut weights = GlimmerWeights::load(&ctx, g, sc, &cfg, &target_layers)?;
 
-        let max_ch = if total_vram >= 48 * (1usize << 30) {
+        let max_ch = if total_vram >= 30 * (1usize << 30) {
             GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
-        } else if total_vram >= 30 * (1usize << 30) {
-            2048
         } else {
             1024
         };
@@ -632,10 +630,10 @@ impl GlimmerCuda {
         let swa_kv_bytes = (cfg.n_swa_layers() * swa_ring_len * 2 * nkv * swa_head_u32 * 4).max(16);
         let fp16_glob_bytes = cfg.n_global_layers() * ctx_aligned * 2 * nkv * 64 * 4;
         let (free_after_weights, _) = ctx.mem_info().unwrap_or((0, 0));
-        // Use uncompressed FP16 Global KV automatically when plenty of VRAM remains (`>= 6 GiB` headroom after FP16 KV,
-        // e.g. up to full `1M` context on 96 GiB RTX PRO 6000!) unless `LUNATIC_GLIMMER_KV_Q8=1` forces `Q8_0`.
-        let auto_fp16_fits = total_vram >= 40 * (1usize << 30)
-            && free_after_weights >= fp16_glob_bytes.saturating_add(6 * (1usize << 30));
+        // Use uncompressed FP16 Global KV automatically when plenty of VRAM remains (`>= 7 GiB` headroom after FP16 KV,
+        // e.g. 128K–512K on 32 GiB RTX 5090 and full `1M` context on 96 GiB RTX PRO 6000!) unless `LUNATIC_GLIMMER_KV_Q8=1` forces `Q8_0`.
+        let auto_fp16_fits = total_vram >= 30 * (1usize << 30)
+            && free_after_weights >= fp16_glob_bytes.saturating_add(7 * (1usize << 30));
         let glob_kv_q8 = if env_flag("LUNATIC_GLIMMER_KV_Q8") {
             true
         } else if kv_bf16 || env_flag("LUNATIC_GLIMMER_KV_F16") || auto_fp16_fits {
@@ -680,7 +678,7 @@ impl GlimmerCuda {
         let slot_snap_bytes = swa_kv_bytes + df2_ring_bytes;
         let n_prefix_slots = if total_vram >= 48 * GIB && free_after_kv >= 8 * GIB {
             8usize
-        } else if total_vram >= 40 * GIB && free_after_kv >= 4 * GIB {
+        } else if total_vram >= 30 * GIB && free_after_kv >= 4 * GIB {
             4usize
         } else if free_after_kv >= GIB || slot_snap_bytes <= 24 * (1 << 20) {
             2usize
@@ -950,9 +948,13 @@ impl GlimmerCuda {
         if is_swa {
             if self.kernels.sm_count >= 128 { 8 } else { 4 }
         } else if m == 1 {
-            if self.kernels.sm_count >= 128 { GLIMMER_MAX_SPLIT_K } else { 16 }
+            if self.kernels.sm_count >= 128 {
+                ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
+            } else {
+                16
+            }
         } else if wide_q256 && self.kernels.sm_count >= 128 {
-            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 94 = 188` CTAs on RTX PRO 6000) with `1x` KV DRAM read!
+            // `gx == 1` (`1 x nkv x split_k` CTAs): fill every SM (`2 * 85 = 170` on RTX 5090, `2 * 94 = 188` on RTX PRO 6000) with `1x` KV DRAM read!
             ((self.kernels.sm_count as usize) / nkv).clamp(32, GLIMMER_MAX_SPLIT_K)
         } else if self.kernels.sm_count >= 128 {
             32
@@ -1557,8 +1559,26 @@ impl GlimmerCuda {
     }
 
     fn enqueue_verify_greedy(&mut self, m: usize, pos0: usize) -> Result<()> {
-        let frame = [pos0 as u32, m as u32, 0u32, 0u32];
-        self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+        self.enqueue_verify_graph(m, pos0, None)
+    }
+
+    fn enqueue_verify_graph(&mut self, m: usize, pos0: usize, tree_masks: Option<&[u32; 16]>) -> Result<()> {
+        if let Some(masks) = tree_masks {
+            let mut fr = [0u32; 19];
+            fr[0] = pos0 as u32;
+            fr[1] = m as u32;
+            fr[2] = 1;
+            fr[3] = 1;
+            for i in 1..m {
+                let p = masks[i] as usize;
+                ensure!(p < i, "invalid Glimmer tree parent {p} for node {i}");
+                fr[3 + i] = fr[3 + p] | (1u32 << i);
+            }
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&fr), &self.stream)?;
+        } else {
+            let frame = [pos0 as u32, m as u32, 0u32, 0u32];
+            self.scratch.d_frame.write_async(0, bytemuck::cast_slice(&frame), &self.stream)?;
+        }
 
         let use_graph = !env_flag("INK_NO_GRAPH") && matches!(m, 8 | 16 | 32);
         if use_graph && m == 32 {
@@ -1645,6 +1665,68 @@ impl GlimmerCuda {
         Ok(out_ids)
     }
 
+    fn tree_decode_enabled(&self) -> bool {
+        self.dflash2.is_some()
+            && !self.glob_kv_q8
+            && self.kernels.sm.has_nvfp4_hw()
+            && self.n_draft >= 15
+            && std::env::var("LUNATIC_GLIMMER_TREE").map(|v| v != "0").unwrap_or(true)
+    }
+
+    fn verify_tree_greedy(&mut self, toks: &[u32], pos0: usize, parents: &[u32; 16]) -> Result<Vec<u32>> {
+        let m = toks.len();
+        ensure!(m == 16, "verify_tree_greedy expects 16 nodes, got {m}");
+        ensure!(pos0 + m <= self.ctx_cap, "GlimmerCuda tree verify context overflow: {} > {}", pos0 + m, self.ctx_cap);
+        self.ctx.bind()?;
+        let mut t_i32 = [0i32; 16];
+        for (i, &t) in toks.iter().enumerate() {
+            t_i32[i] = t as i32;
+        }
+        self.scratch.d_tokens.write_async(0, bytemuck::cast_slice(&t_i32[..m]), &self.stream)?;
+        self.enqueue_verify_graph(m, pos0, Some(parents))?;
+        let mut out_ids = vec![0u32; m];
+        self.stream.synchronize()?;
+        self.scratch.d_next_ids.read(0, bytemuck::cast_slice_mut(&mut out_ids))?;
+        Ok(out_ids)
+    }
+
+    fn compact_tree_path(&self, pos: usize, path: &[usize], count: usize) -> Result<()> {
+        ensure!(!self.glob_kv_q8, "tree compaction requires FP16 global KV");
+        ensure!(count <= 16 && path.len() >= count, "invalid tree path count {count}");
+        let mut packed = 0u64;
+        for r in 0..count {
+            packed |= ((path[r] as u64) & 15u64) << (4 * r);
+        }
+        let tap_stride_uint4 = (self.target_layers.len() * self.cfg.n_embd as usize) / 8;
+        let nkv = self.cfg.n_kv as u32;
+        let n_layer = self.cfg.n_layer as u32;
+        let mut args = crate::params::AsrOpArgs {
+            b0: self.d_kv_swa.ptr(),
+            b1: self.d_kv_glob.ptr(),
+            b2: self.scratch.d_taps_bf16.ptr(),
+            b3: packed,
+            b4: nkv as u64,
+            b5: tap_stride_uint4 as u64,
+            a0: pos as u32,
+            a1: count as u32,
+            a2: self.cfg.n_swa_layers() as u32,
+            a3: n_layer,
+            a4: self.swa_ring_len as u32,
+            a5: self.ctx_cap as u32,
+            ..Default::default()
+        };
+        let tap_stripes = (tap_stride_uint4 as u32).div_ceil(32);
+        let grid = n_layer * nkv + tap_stripes;
+        unsafe {
+            self.kernels.launch(
+                "gl_commit_path",
+                &LaunchConfig::new([grid, 1, 1], [512, 1, 1], &self.stream),
+                &mut args,
+            )?;
+        }
+        Ok(())
+    }
+
     fn prefill_inner(&mut self, prompt: &[u32], want_last_logits: bool) -> Result<u32> {
         let (pred, deferred) = self.prefill_inner_ex(prompt, want_last_logits, false)?;
         debug_assert!(deferred.is_none());
@@ -1704,7 +1786,7 @@ impl GlimmerCuda {
 
             let slot = 1 + (chunk_idx % ring_n);
             let tok_off = slot * self.scratch.max_rows * 4;
-            let frame_off = slot * 64;
+            let frame_off = slot * 128;
             t_i32.clear();
             t_i32.extend(slice.iter().map(|&x| x as i32));
             let frame = [pos0 as u32, take as u32, 0u32, 0u32];
@@ -1927,10 +2009,36 @@ impl GlimmerCuda {
 
             // 2. Otherwise run CUDA-graphed non-causal block-16 DFlash-2 drafter if loaded
             let mut df2_pipelined_want: Option<usize> = None;
+            let mut tree_round = false;
+            let mut tree_parents = [0u32; 16];
             if !have_block && self.has_draft() && max_step >= 2 && rem_ctx >= 2 {
                 let want_nd = self.n_draft.min(rem_ctx - 1);
                 if want_nd >= 1 {
-                    if greedy && !prof {
+                    let use_tree = greedy && !prof && want_nd == 15 && rem_ctx >= 16 && self.tree_decode_enabled();
+                    if use_tree {
+                        self.ctx.bind()?;
+                        let tp0 = std::time::Instant::now();
+                        if let Some(ref mut df2) = self.dflash2 {
+                            let want = df2.propose_tree_block(
+                                &self.kernels,
+                                &self.stream,
+                                &self.weights.embed_w,
+                                &self.weights.w_output,
+                                anchor,
+                                cur_pos,
+                                self.n_draft,
+                                &mut block,
+                                &mut tree_parents,
+                            )?;
+                            if want >= 2 {
+                                have_block = true;
+                                tree_round = true;
+                            }
+                        }
+                        if prof {
+                            t_prop_s += tp0.elapsed().as_secs_f64();
+                        }
+                    } else if greedy && !prof {
                         self.ctx.bind()?;
                         if let Some(ref mut df2) = self.dflash2 {
                             let (want, d_out_ptr) = df2.enqueue_propose_block(
@@ -1995,9 +2103,32 @@ impl GlimmerCuda {
             let prop_n = m - 1;
             stats.rounds += 1;
             stats.drafted += prop_n;
+            let mut tree_path: Option<([usize; 16], usize)> = None;
 
             let tv0 = std::time::Instant::now();
             let (n_acc, bonus) = if greedy {
+                if tree_round {
+                    let preds = self.verify_tree_greedy(&block, cur_pos, &tree_parents)?;
+                    let mut path = [0usize; 16];
+                    let mut n = 0usize;
+                    let mut path_tokens = block.clone();
+                    for i in 1..m {
+                        let prev = path[n];
+                        if tree_parents[i] as usize != prev {
+                            continue;
+                        }
+                        if preds[prev] == path_tokens[i] {
+                            n += 1;
+                            path[n] = i;
+                            path_tokens[n] = path_tokens[i];
+                        }
+                    }
+                    let bonus = preds[path[n]];
+                    block.clear();
+                    block.extend_from_slice(&path_tokens[..=n]);
+                    tree_path = Some((path, n));
+                    (n, bonus)
+                } else {
                 let preds = if let Some(want) = df2_pipelined_want {
                     self.enqueue_verify_greedy(want, cur_pos)?;
                     let mut preds = vec![0u32; want];
@@ -2022,6 +2153,7 @@ impl GlimmerCuda {
                     acc += 1;
                 }
                 (acc, preds[acc])
+                }
             } else {
                 let scfg = sample.unwrap().0;
                 let all_logits = self.verify_batch_logits(&block, cur_pos)?;
@@ -2082,6 +2214,9 @@ impl GlimmerCuda {
                 self.gpu_kv_tokens.truncate(cur_pos + kv_consumed);
             }
 
+            if let Some((path, _)) = tree_path {
+                self.compact_tree_path(cur_pos, &path, kv_consumed)?;
+            }
             if let Some(ref mut d) = sam {
                 for &t in committed_slice {
                     d.push(t);
