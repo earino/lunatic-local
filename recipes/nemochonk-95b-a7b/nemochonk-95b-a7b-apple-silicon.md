@@ -38,7 +38,9 @@ Inspect the Metal working-set budget before serving:
 ./target/release/lunatic-local probe
 ```
 
-On a **128 GiB Apple M4 Max**, `--ctx 131072` reports `53.52 GiB / 107.52 GiB GPU heap` (`weights 51.93 GiB`, `kv 0.79 GiB`, `state 0.03 GiB`, `fixed 0.78 GiB`).
+On a **128 GiB Apple M4 Max**, `--ctx 131072` reports `53.52 GiB / 107.52 GiB GPU heap` (`weights 51.93 GiB`, `kv 0.79 GiB`, `state 0.03 GiB`, `fixed 0.78 GiB`). `info` honors `--chunk` and rejects `--slots > 1` for NemoChonk.
+
+**Checkpoint profile validation:** the Metal loader rejects an unsupported `params.json` with a clear error instead of miscomputing: FP8 DSA KV cache requires `head_dim == 256`, MTP must be one MoE layer (`mtp.n_layers == 1`, `mtp.is_moe == true`), and `dsa.fp8_indexer` / `moe.expert_latent_rms_norm` must be enabled. `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` are honored when disabled.
 
 ---
 
