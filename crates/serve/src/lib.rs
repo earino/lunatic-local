@@ -2482,7 +2482,7 @@ impl Engine {
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
-                            let _ = gl.generate_stream(g, sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                            let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
