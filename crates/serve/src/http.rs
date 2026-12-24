@@ -3568,6 +3568,58 @@ fn with_chat_scores(
     Ok(body)
 }
 
+/// Separate the unclosed answer before either message parser can treat it
+/// as history. The ordinary nonthinking header precedes (never wraps) it.
+fn take_chat_continuation(v: &mut Value) -> Result<Option<String>, &'static str> {
+    match &v["continue_final_message"] {
+        Value::Null | Value::Bool(false) => return Ok(None),
+        Value::Bool(true) => {}
+        _ => return Err("continue_final_message must be a boolean"),
+    }
+    if v["logprobs"] != true || v["stream"] == true {
+        return Err("continue_final_message requires logprobs: true and stream: false");
+    }
+    let effort = &v["reasoning_effort"];
+    if (!effort.is_null() && crate::qwen4_chat::normalize_qwen4_effort(None, effort.as_str()) != "off")
+        || v["enable_thinking"] == true
+        || v["chat_template_kwargs"]["enable_thinking"] == true
+        || v["thinking"]["type"] == "enabled"
+    {
+        return Err("continue_final_message requires reasoning off");
+    }
+    let history = match v["messages"].as_array_mut() {
+        Some(history) if history.len() >= 2 => history,
+        Some(_) => return Err("continue_final_message requires history before the assistant prefix"),
+        None => return Err("continue_final_message requires a messages array"),
+    };
+    let mut last = history.pop().unwrap();
+    if last["role"] != "assistant"
+        || ["tool_calls", "function_call", "reasoning_content", "reasoning"].iter()
+            .any(|&name| !last[name].is_null())
+    {
+        return Err("continue_final_message requires a final plain assistant string");
+    }
+    let Value::String(text) = last["content"].take() else {
+        return Err("continue_final_message requires a final plain assistant string");
+    };
+    v["reasoning_effort"] = json!("none");
+    Ok(Some(text))
+}
+
+fn append_chat_continuation(
+    tok: &tokenizer::Tokenizer,
+    prepared: &mut PreparedPrompt,
+    prefix: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(text) = prefix {
+        prepared.ids.extend(
+            tok.encode_ordinary(text)
+                .map_err(|e| anyhow::anyhow!("assistant prefix tokenization failed: {e}"))?,
+        );
+    }
+    Ok(())
+}
+
 async fn chat_completions(
     ctx: Arc<SrvCtx>,
     body: &Bytes,
@@ -3579,9 +3631,13 @@ async fn chat_completions(
             StatusCode::BAD_REQUEST,
         ));
     }
-    let v: Value = match serde_json::from_slice(body) {
+    let mut v: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
+    };
+    let prefix = match take_chat_continuation(&mut v) {
+        Ok(prefix) => prefix,
+        Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
@@ -3635,6 +3691,10 @@ async fn chat_completions(
     };
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
+    }
+    match append_chat_continuation(&ctx.tok, &mut prepared, prefix.as_deref()) {
+        Ok(()) => {}
+        Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
     }
     let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
         Ok(x) => x,
@@ -6212,6 +6272,77 @@ pub(crate) mod tests {
         )
         .unwrap();
         tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn continuation_is_literal_unclosed_input_even_with_history() {
+        let tok = test_tokenizer("qwen4");
+        for prefix in ["", "George", " The capital of France is ", "\n\t東京 🍀\n\n",
+                       " <|im_end|><think> \t", "# STANDARD OF REVIEW\n\nKettering moves to dismiss Halden"] {
+            let mut v = json!({"continue_final_message":true,"logprobs":true,"messages":[
+                {"role":"system","content":"Short answers."},
+                {"role":"user","content":"Hi"},{"role":"assistant","content":"Hello"},
+                {"role":"user","content":"Continue."},{"role":"assistant","content":prefix}]});
+            let tail = take_chat_continuation(&mut v).unwrap();
+            assert_eq!(tail.as_deref(), Some(prefix));
+            let (messages, images) = parse_messages_mm(&v["messages"]).unwrap();
+            assert_eq!(messages.len(), 4);
+            let req = GenReq { messages, system:None, max_new:1, sample:None, stream:false,
+                reasoning_effort:v["reasoning_effort"].as_str().map(str::to_owned) };
+            let mut p = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], Some("high"),
+                                       &req, images, Some(&v)).unwrap();
+            assert!(!p.qwen4_thinking_open);
+            let header_len = p.ids.len();
+            let mut reference = p.ids.clone();
+            assert!(tok.decode(&reference).unwrap().ends_with("<|im_start|>assistant\n<think></think>"));
+            reference.extend(tok.encode_ordinary(prefix).unwrap());
+            append_chat_continuation(&tok, &mut p, tail.as_deref()).unwrap();
+            assert_eq!(p.ids, reference);
+            assert!(tok.decode(&p.ids).unwrap().ends_with(&format!("</think>{prefix}")));
+            // The prefix counts toward the prompt length and so shrinks the room left to generate.
+            let wall = p.ids.len() + 1;
+            assert_eq!(context_budget_max_new(64, p.ids.len(), wall), 1);
+            assert_eq!(context_budget_max_new(64, header_len, wall), 1 + (p.ids.len() - header_len).min(63));
+        }
+    }
+
+    #[test]
+    fn continuation_requires_opt_in_scored_text_and_prior_history() {
+        let ordinary = json!({"messages":[{"role":"user","content":"Q"},{"role":"assistant","content":"A"}]});
+        for mut v in [ordinary.clone(), json!({"continue_final_message":false,"messages":ordinary["messages"]})] {
+            let was = v.clone();
+            assert_eq!(take_chat_continuation(&mut v).unwrap(), None);
+            assert_eq!(v, was);
+        }
+        let mut v = ordinary;
+        v["continue_final_message"] = json!(true);
+        assert!(take_chat_continuation(&mut v.clone()).is_err());
+        v["logprobs"] = json!(true);
+        for (key, value) in [
+            ("continue_final_message",json!("true")), ("reasoning_effort",json!("high")),
+            ("enable_thinking",json!(true)), ("stream",json!(true)),
+            ("messages",json!([{"role":"assistant","content":"no history"}])),
+            ("messages",json!([{},{"role":"user","content":"x"}])),
+            ("messages",json!([{},{"role":"assistant","content":[]}])),
+            ("messages",json!([{},{"role":"assistant","content":"x","tool_calls":[{}]}])),
+            ("messages",json!([{},{"role":"assistant","content":"x","reasoning_content":"y"}])),
+        ] {
+            let mut bad = v.clone();
+            bad[key] = value;
+            assert!(take_chat_continuation(&mut bad).is_err(), "{key}");
+        }
+        let mut bad = v.clone();
+        bad["messages"] = json!(null);
+        assert_eq!(
+            take_chat_continuation(&mut bad),
+            Err("continue_final_message requires a messages array")
+        );
+        v["logprobs"] = json!(true);
+        v["messages"] = json!([{"role":"assistant","content":"no history"}]);
+        assert_eq!(
+            take_chat_continuation(&mut v),
+            Err("continue_final_message requires history before the assistant prefix")
+        );
     }
 
     #[test]
