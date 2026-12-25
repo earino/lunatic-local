@@ -1095,6 +1095,20 @@ pub struct Engine {
     pub last_prefix: prefix_cache::PrefixReport,
 }
 
+fn validate_perm(inv: &[u8]) -> Result<()> {
+    ensure!(inv.len() == VOCAB * 4, "bad vocabulary permutation length");
+    let mut seen = vec![false; VOCAB];
+    for bytes in inv.chunks_exact(4) {
+        let idx = u32::from_le_bytes(bytes.try_into().unwrap()) as usize;
+        ensure!(idx < VOCAB, "bad vocabulary index");
+        ensure!(
+            !std::mem::replace(&mut seen[idx], true),
+            "duplicate vocabulary index"
+        );
+    }
+    Ok(())
+}
+
 /// Conservative GPU working set including load-time scratch.
 pub fn working_set(ctx: usize, draft: bool) -> Result<usize> {
     ensure!(
@@ -1209,11 +1223,7 @@ impl Engine {
             b.weight(name, n)?;
         }
         let inv = b.loader.bytes("head.inv_perm", VOCAB * 4)?;
-        ensure!(
-            inv.chunks_exact(4)
-                .all(|x| (u32::from_le_bytes(x.try_into().unwrap()) as usize) < VOCAB),
-            "bad vocabulary index"
-        );
+        validate_perm(&inv)?;
         b.put("perm", &inv)?;
         b.put("head.meta", bytemuck::bytes_of(&[8u32, 0, 0, 0]))?;
         ensure!(
@@ -1405,6 +1415,7 @@ impl Engine {
             "invalid Neutrino-2 prompt length {}",
             ids.len()
         );
+        cancel::check()?;
 
         use prefix_cache::MissReason;
         let lcp = self.common_prefix(ids);
@@ -1455,6 +1466,7 @@ impl Engine {
     fn prefill(&mut self, gpu: &Gpu, ids: &[u32], save: bool) -> Result<()> {
         let end = self.pos + ids.len();
         for chunk in ids.chunks(BATCH) {
+            cancel::check()?;
             // The CPU expands independent embeddings directly into disjoint
             // rows of unified memory before submitting the GPU work.
             const ROW_BYTES: usize = 4 * D * 4;
@@ -2164,6 +2176,92 @@ mod tests {
         ids[10] += 1;
         ids.push(0);
         assert_eq!(engine.reusable_prefix(&ids), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn perm_validation_rejects_oob_and_duplicates() {
+        let mut perm: Vec<u32> = (0..VOCAB as u32).collect();
+        assert!(validate_perm(bytemuck::cast_slice(&perm)).is_ok());
+
+        perm[VOCAB - 1] = VOCAB as u32;
+        assert!(validate_perm(bytemuck::cast_slice(&perm)).is_err());
+
+        perm[VOCAB - 1] = 0;
+        assert!(validate_perm(bytemuck::cast_slice(&perm)).is_err());
+
+        assert!(validate_perm(bytemuck::cast_slice(&perm[..VOCAB - 1])).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an Apple GPU"]
+    fn greedy_verify_matches_softcap_tiebreak() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let logits = gpu.alloc((VOCAB * 4) as u64)?;
+        let perm = gpu.alloc((VOCAB * 4) as u64)?;
+        let result = gpu.alloc((VOCAB * 4) as u64)?;
+        let candidates = gpu.alloc((WINNERS * 2 * 4) as u64)?;
+        let plain = gpu.native_pipe(
+            &format!("#define OP_Unpermute 1\n{SRC}"),
+            &[&logits, &perm, &result, &candidates],
+            4,
+            256,
+        )?;
+        let verify = gpu.native_pipe(
+            &format!("#define OP_Unpermute 1\n#define GREEDY_VERIFY 1\n{SRC}"),
+            &[&logits, &perm, &result, &candidates],
+            4,
+            256,
+        )?;
+        let mut h_logits = vec![0.0f32; VOCAB];
+        h_logits[10] = 300.0;
+        h_logits[42] = 330.0;
+        let h_perm: Vec<u32> = (0..VOCAB as u32).collect();
+        gpu.write_buf(&logits, bytemuck::cast_slice(&h_logits))?;
+        gpu.write_buf(&perm, bytemuck::cast_slice(&h_perm))?;
+        gpu.write_buf(&result, bytemuck::cast_slice(&vec![-123.0f32; VOCAB]))?;
+        let groups = VOCAB.div_ceil(256) as u32;
+        let pc = [0u32; 4];
+
+        let mut verify_cand = vec![[0u32; 2]; WINNERS];
+        gpu.run_items(
+            &[Item::Dispatch2(&verify, bytemuck::bytes_of(&pc), groups, 1, true)],
+            1,
+        )?;
+        gpu.read_buf(&candidates, bytemuck::cast_slice_mut(&mut verify_cand))?;
+        let mut sentinel = [0.0f32; 1];
+        gpu.read_buf_at(&result, (10 * 4) as u64, bytemuck::cast_slice_mut(&mut sentinel))?;
+        assert_eq!(sentinel[0], -123.0);
+
+        let mut plain_cand = vec![[0u32; 2]; WINNERS];
+        gpu.run_items(
+            &[Item::Dispatch2(&plain, bytemuck::bytes_of(&pc), groups, 1, true)],
+            1,
+        )?;
+        gpu.read_buf(&candidates, bytemuck::cast_slice_mut(&mut plain_cand))?;
+
+        assert_eq!(eagle::best(&plain_cand), 10);
+        assert_eq!(eagle::best(&verify_cand), 10);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires NEUTRINO_MODEL_DIR and Apple silicon"]
+    fn cancelled_prefill_aborts_and_leaves_engine_usable() -> Result<()> {
+        let path = std::env::var("NEUTRINO_MODEL_DIR")?;
+        let gpu = Gpu::new()?;
+        let mut engine = Engine::new(&gpu, &Path::new(&path).join("neutrino-2-mac.weights"), 1024)?;
+        let err = {
+            let _guard = cancel::scope(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+            engine.eval_logits(&gpu, &[1, 2, 3]).unwrap_err()
+        };
+        assert!(
+            err.to_string().contains("generation cancelled"),
+            "unexpected error: {err:#}"
+        );
+        let (logits, cached) = engine.eval_logits(&gpu, &[1, 2, 3])?;
+        assert_eq!(cached, 0);
+        assert!(logits.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

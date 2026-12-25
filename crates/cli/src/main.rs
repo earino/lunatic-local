@@ -248,8 +248,19 @@ fn main() -> Result<()> {
                     let ctx = flag("--ctx", 32_768) as usize;
                     anyhow::ensure!(flag("--slots", 1) == 1 && flag("--tp", 1) == 1,
                         "Neutrino-2 requires one Metal GPU and one slot");
-                    let draft = !no_draft && flag_opt("--n-draft") != Some(0)
-                        && (flag_str("--draft").is_some() || model.join(model::neutrino::DRAFT_FILE).is_file());
+                    let draft = if !no_draft && flag_opt("--n-draft") != Some(0) {
+                        if let Some(path) = flag_str("--draft") {
+                            anyhow::ensure!(
+                                Path::new(&path).is_file(),
+                                "Neutrino-2 draft file not found: {path}"
+                            );
+                            true
+                        } else {
+                            model.join(model::neutrino::DRAFT_FILE).is_file()
+                        }
+                    } else {
+                        false
+                    };
                     let bytes = model::neutrino::metal::working_set(ctx, draft)?;
                     let mode = if draft { "EAGLE3" } else { "plain" };
                     let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
@@ -826,6 +837,10 @@ fn main() -> Result<()> {
                     "Neutrino-2 Mac weights require the Metal backend");
                 anyhow::ensure!(slots_cli == 1 && !kv_fp8 && !kv_q8 && !kv_bf16 && !bf16,
                     "Neutrino-2 supports one slot and FP16 KV");
+                anyhow::ensure!(
+                    (1..=131_072).contains(&ctx),
+                    "invalid Neutrino-2 context {ctx}"
+                );
                 anyhow::ensure!(n_draft_opt.unwrap_or(0) == 0 || no_draft,
                     "Neutrino-2 chooses draft length automatically. Use --draft FILE or --no-draft");
             }

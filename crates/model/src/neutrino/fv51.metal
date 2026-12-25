@@ -1040,10 +1040,8 @@ kernel void main0(IN(float, logits, 0), IN(uint, perm, 1), ARG(float, result, 2)
     candidates += batch * 6256;
     float score = -INFINITY;
     if (i < 200058) {
-#ifdef GREEDY_VERIFY
-        score = logits[perm[i]];
-#else
         score = 30 * tanh(logits[perm[i]] / 30.f);
+#ifndef GREEDY_VERIFY
         if (batch == 0)
             result[i] = score;
 #endif
