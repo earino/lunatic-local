@@ -59,9 +59,23 @@ curl -sS http://127.0.0.1:18765/v1/chat/completions \
   projections use the same route table. The output returns to the original
   token and route. Only the last prompt row needs the vocabulary head.
 - Use the same FP32 matrix accumulation for expert weights and NF4 attention
-  projections. Metal 4 on Apple GPU family 9 or later uses Metal Performance
-  Primitives. Earlier devices use SIMD-group matrices. The two paths decode
-  weights into alternating buffers in threadgroup memory.
+  projections during prefill. Metal 4 on Apple GPU family 9 or later uses
+  Metal Performance Primitives; earlier devices use SIMD-group matrices. The
+  two paths decode weights into alternating buffers in threadgroup memory.
+- Prefill attention uses a `simdgroup_half8x8` tiled FlashAttention-2 kernel
+  (`32×32` query/key tiles, `25.5 KiB` threadgroup memory), skipping relative
+  position bias loads on global tiles beyond distance 1,024 while preserving
+  per-row length scaling, the zero-valued attention sink, local ring wrap,
+  and the output sigmoid gate.
+- Decode and EAGLE3 verification use register-direct FP32-accumulated expert
+  kernels (skipping route compaction at `M=1` and `Gather` for both `M=1` and
+  verification via a 4-slot scalar route table), single-pass FP32 NF4
+  attention projections, and row-batched dense, low-rank correction, and
+  message-gate kernels. Repeat passes in the middle loop reuse the unchanged
+  layer-6 depth projection and local normalized input.
+- Greedy verification skips the monotonic `tanh` and full-logit buffer write
+  in `OP_Unpermute`, and independent draft projections (`q/k/v` and `gate/up`)
+  dispatch without serial barriers.
 - Split causal convolutions into blocks of 16 rows. Each block reads its
   three preceding inputs. Only the first block reads and advances the live
   history. Interior checkpoints save the three raw inputs at each boundary.

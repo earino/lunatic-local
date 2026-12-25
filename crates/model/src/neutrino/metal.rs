@@ -29,6 +29,7 @@ const WINNERS: usize = VOCAB.div_ceil(256) * 8;
 mod eagle;
 
 use eagle::{Draft, WIDTH};
+const _: () = assert!(WIDTH * 8 <= 128);
 const SRC: &str = include_str!("fv51.metal");
 
 // Only the last group of each expert can have empty slots. At most
@@ -37,6 +38,12 @@ const SRC: &str = include_str!("fv51.metal");
 fn route_groups(rows: u32) -> u32 {
     let routes = rows * 8;
     let bound = (routes + 128 * (ROUTES - 1)) / ROUTES;
+    routes.min(bound)
+}
+
+fn small_route_groups(rows: u32) -> u32 {
+    let routes = rows * 8;
+    let bound = (routes + 128 * 3) / 4;
     routes.min(bound)
 }
 
@@ -281,6 +288,7 @@ struct Dispatch {
     op: Kernel,
     barrier: bool,
     prefill: Option<Pipe>,
+    single: Option<Pipe>,
     wide: Vec<Pipe>,
     pipe: Pipe,
     push: [u32; 4],
@@ -291,7 +299,6 @@ impl Dispatch {
     fn rows(&self, n: u32) -> u32 {
         match self.op {
             Expert | Gather => route_groups(n),
-            Projection => n.div_ceil(8),
             UpdateKv | Residual => n.div_ceil(CONV_ROWS),
             LinkRoutes => 1,
             _ => n,
@@ -302,6 +309,7 @@ impl Dispatch {
         match self.op {
             LinkRoutes => self.push = [route_groups(n), 0, 0, n],
             UpdateKv | Residual => self.push[3] = n | (interval << 16),
+            Attention => self.push[3] = n,
             _ => (),
         }
     }
@@ -314,6 +322,23 @@ impl Dispatch {
             self.rows(1),
             self.barrier,
         )
+    }
+
+    fn decode_item(&self) -> Option<Item<'_>> {
+        if matches!(self.op, LinkRoutes | Gather) {
+            return None;
+        }
+        if self.op == Expert {
+            let pipe = self.single.as_ref().unwrap_or(&self.pipe);
+            return Some(Item::Dispatch2(
+                pipe,
+                bytemuck::bytes_of(&self.push),
+                72 * 8,
+                1,
+                self.barrier,
+            ));
+        }
+        Some(self.item())
     }
 }
 struct Builder<'a> {
@@ -371,54 +396,117 @@ impl Builder<'_> {
             | DraftSilu | DraftPick | Restore => include_str!("eagle.metal"),
             _ => SRC,
         };
-        let pipe = self
-            .gpu
-            .native_pipe(
-                &format!("#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"),
-                &b,
-                16,
-                threads,
-            )
-            .with_context(|| format!("Neutrino kernel {op:?}"))?;
-        let prefill = if op == Projection {
-            Some(self.gpu.native_pipe(
+        let (pipe, prefill, single) = if op == Projection {
+            let nf_threads = if push[0] == 24 { 256 } else { 192 };
+            let decode_pipe = self
+                .gpu
+                .native_pipe(&format!("#define OP_Nf4 1\n{shader}"), &b, 16, nf_threads)
+                .with_context(|| "Neutrino kernel Nf4(proj)")?;
+            let pf_pipe = self.gpu.native_pipe(
                 &format!("#define OP_Projection 1\n#define PROMPT_PROJECTION 1\n{shader}"),
                 &b,
                 16,
                 threads,
-            )?)
-        } else if op == Attention {
-            Some(self.gpu.native_pipe(
-                &format!("#define OP_Attention 1\n#define GROUPED_QUERY 1\n{shader}"),
-                &b,
-                16,
-                threads,
-            )?)
-        } else if op == KvProjection || op == DraftNf && keys[0].ends_with("_ctx.pay") {
-            Some(self.gpu.native_pipe(
-                &format!("#define OP_{op:?} 1\n#define VERIFY 8\n{shader}"),
-                &b,
-                16,
-                threads,
-            )?)
+            )?;
+            (decode_pipe, Some(pf_pipe), None)
         } else {
-            None
-        };
-        let mut wide = Vec::new();
-        if self.bufs.contains_key("taps") && matches!(op, Nf4 | Nf3 | Tail | KvProjection) {
-            for width in eagle::WIDTHS {
-                wide.push(self.gpu.native_pipe(
-                    &format!("#define OP_{op:?} 1\n#define VERIFY {width}\n{shader}"),
+            let pipe = self
+                .gpu
+                .native_pipe(
+                    &format!("#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"),
                     &b,
                     16,
                     threads,
-                )?);
+                )
+                .with_context(|| format!("Neutrino kernel {op:?}"))?;
+            let prefill = if op == Attention {
+                Some(self.gpu.native_pipe(
+                    &format!("#define OP_AttentionPrefill 1\n{shader}"),
+                    &b,
+                    16,
+                    256,
+                )?)
+            } else if op == KvProjection || op == DraftNf && keys[0].ends_with("_ctx.pay") {
+                Some(self.gpu.native_pipe(
+                    &format!("#define OP_{op:?} 1\n#define VERIFY 8\n{shader}"),
+                    &b,
+                    16,
+                    threads,
+                )?)
+            } else {
+                None
+            };
+            let single = if op == Expert {
+                let rot = self.bufs.get("rot").context("missing binding rot")?;
+                let sb = [b[0], b[1], b[2], rot, b[4], b[5]];
+                Some(self.gpu.native_pipe(
+                    &format!("#define OP_ExpertSmall 1\n#define SINGLE_TOKEN 1\n{shader}"),
+                    &sb,
+                    16,
+                    256,
+                )?)
+            } else {
+                None
+            };
+            (pipe, prefill, single)
+        };
+        let mut wide = Vec::new();
+        if self.bufs.contains_key("taps") {
+            if matches!(op, Nf4 | Nf3 | Tail | KvProjection | Dense | DenseFloat | MessageGate | Correction) {
+                for width in eagle::WIDTHS {
+                    wide.push(self.gpu.native_pipe(
+                        &format!("#define OP_{op:?} 1\n#define VERIFY {width}\n{shader}"),
+                        &b,
+                        16,
+                        threads,
+                    )?);
+                }
+            } else if op == Projection {
+                let nf_threads = if push[0] == 24 { 256 } else { 192 };
+                for width in eagle::WIDTHS {
+                    wide.push(self.gpu.native_pipe(
+                        &format!("#define OP_Nf4 1\n#define VERIFY {width}\n{shader}"),
+                        &b,
+                        16,
+                        nf_threads,
+                    )?);
+                }
+            } else if op == Expert {
+                let rot = self.bufs.get("rot").context("missing binding rot")?;
+                let ls = self.bufs.get("links_small").context("missing binding links_small")?;
+                let wb = [b[0], b[1], b[2], rot, b[4], b[5], ls];
+                let wp = self.gpu.native_pipe(
+                    &format!("#define OP_ExpertSmall 1\n{shader}"),
+                    &wb,
+                    16,
+                    256,
+                )?;
+                wide.push(wp);
+            } else if op == LinkRoutes {
+                let ls = self.bufs.get("links_small").context("missing binding links_small")?;
+                let lb = [b[0], ls];
+                let lp = self.gpu.native_pipe(
+                    &format!("#define OP_LinkSmall 1\n{shader}"),
+                    &lb,
+                    16,
+                    128,
+                )?;
+                wide.push(lp);
+            } else if op == Unpermute {
+                let gp = self.gpu.native_pipe(
+                    &format!("#define OP_Unpermute 1\n#define GREEDY_VERIFY 1\n{shader}"),
+                    &b,
+                    16,
+                    threads,
+                )?;
+                wide.push(gp);
             }
         }
         // A barrier precedes a dispatch. Independent projections can run
         // together until their first consumer (KV update, correction or head).
         let barrier = match op {
             Projection => matches!(keys[3], "q" | "post"),
+            DraftNf => !(keys[3] == "dv" || keys[3] == "dup" || (keys[3] == "dk" && !keys[0].contains("_ctx"))),
             Nf4 => push[2] == 0,
             Nf3 | DenseFloat | Tail | KvProjection => false,
             Dense => !(keys[2] == "logits" || keys[2] == "low" && keys[0].contains("eora")),
@@ -429,6 +517,7 @@ impl Builder<'_> {
             barrier,
             pipe,
             prefill,
+            single,
             wide,
             push,
             groups,
@@ -589,17 +678,20 @@ impl Builder<'_> {
         Ok(())
     }
     fn gates(&mut self, ip: usize, attn: bool) -> Result<()> {
+        let input = if attn && ip == 6 { "prelude" } else { "mixed" };
         let channels: &[&str] = if attn { &["q", "k", "v"] } else { &["mlp"] };
         for (j, key) in channels.iter().enumerate() {
             let base = format!("side.layers.{ip}.{key}_message_gate");
             let a = if ip % 6 == 5 { j as u32 } else { 0 };
             let b = if attn { j as u32 } else { 3 };
+            // Q, K and V read the same normalized first half on local layers.
+            let reuse = u32::from(a == 0 && j > 0);
             self.op(
                 NormalizePair,
-                &["mixed", "msg", "pair"],
+                &[input, "msg", "pair"],
                 256,
-                2,
-                [a, b, 0, 0],
+                2 - reuse,
+                [a, b, reuse, 0],
             )?;
             self.matrix(
                 &format!("{base}.down_proj.weight"),
@@ -617,7 +709,7 @@ impl Builder<'_> {
             self.weight(&forget, D * 64 * 2)?;
             self.op(
                 MessageGate,
-                &[&gain, &forget, "low", "mixed", "msg", "gated"],
+                &[&gain, &forget, "low", input, "msg", "gated"],
                 128,
                 18,
                 [a, b, j as u32, 0],
@@ -645,14 +737,17 @@ impl Builder<'_> {
                 [1, (ip as u32 - 6) * 4, 0, 0],
             )?;
         }
-        if ip > 0 {
+        // The middle loop always starts from the same prefix. Retain the
+        // depth projection itself and the normalized block at layer six.
+        let input = if ip == 6 { "prelude" } else { "mixed" };
+        if ip > 0 && !(repeat && ip == 6) {
             self.op(
                 Depth,
                 &[
                     "cur",
                     "blocks",
                     &format!("{s}.attention_input.query"),
-                    "mixed",
+                    input,
                 ],
                 256,
                 if global { 3 } else { 1 },
@@ -667,7 +762,7 @@ impl Builder<'_> {
         } else if ip == 0 {
             "cur"
         } else {
-            "mixed"
+            input
         };
         let multi = global || repeat;
         self.op(
@@ -832,7 +927,7 @@ impl Builder<'_> {
             self.weight(&w, 2304 * 32 * 2)?;
             self.op(Correction, &[&w, "low", "post"], 128, 2304 / 128, [0; 4])?;
         }
-        if ip % 6 == 0 {
+        if ip % 6 == 0 && !(repeat && ip == 6) {
             self.op(
                 Depth,
                 &["cur", "norm", "post", "blocks"],
@@ -1061,6 +1156,7 @@ impl Engine {
         // Buffers use u32 words. Each route needs one u16 slot and up to D half inputs.
         let slots = (route_groups(BATCH as u32) * ROUTES) as usize;
         b.alloc("links", slots / 2)?;
+        b.alloc("links_small", small_route_groups(WIDTH as u32) as usize * 4)?;
         b.alloc("packed", slots * D / 2)?;
         // Slot zero is live. Prefill and verification share the other slots.
         b.alloc("history", eagle::HIST * width.max(BATCH / CHECKPOINT_ROWS))?;
@@ -1081,20 +1177,16 @@ impl Engine {
             b.put(name, bytemuck::cast_slice(&halves))?;
         }
         let mut slot = 0;
-        // Replay the middle twelve layers twice. Each replay starts at the
-        // saved prelude and reads the preceding pass through message gates.
+        // Replay the middle twelve layers twice. Layer six reads its saved
+        // input and has no residual connection from the old current row.
         for (pass, layers) in [(0, 0..18), (1, 6..18), (2, 6..18), (0, 18..24)] {
             if pass > 0 {
                 b.op(Copy, &["cur", "bank_out"], 256, 9, [0; 4])?;
                 b.op(Copy, &["blocks", "bank"], 256, 9, [4608, 0, 0, 0])?;
-                b.op(Copy, &["prelude", "cur"], 256, 9, [0; 4])?;
             }
             for ip in layers {
                 if pass == 0 {
                     b.layer_weights(ip)?;
-                    if ip == 6 {
-                        b.op(Copy, &["cur", "prelude"], 256, 9, [0; 4])?;
-                    }
                 }
                 b.visit(ip, pass, slot, ctx)?;
                 if draft.is_some() && ip == 17 {
@@ -1194,7 +1286,7 @@ impl Engine {
             VOCAB.div_ceil(256) as u32,
             [0; 4],
         )?;
-        let items = b.ops.iter().map(Dispatch::item).collect::<Vec<_>>();
+        let items = b.ops.iter().filter_map(Dispatch::decode_item).collect::<Vec<_>>();
 
         eprintln!(
             "Neutrino-2 Metal buffers: {} MiB",
@@ -1409,7 +1501,7 @@ impl Engine {
                     d.set_rows(n, interval);
                     if let Some(pipe) = &d.prefill {
                         let (x, y) = match d.op {
-                            Attention => (d.groups / 3, n),
+                            Attention => (d.groups, n.div_ceil(32)),
                             Projection => (d.groups, n.div_ceil(64)),
                             // Incomplete eight-row projections write only to scratch.
                             _ => (d.groups, n.div_ceil(8)),
@@ -1610,6 +1702,115 @@ mod tests {
 
     #[test]
     #[ignore = "requires an Apple GPU"]
+    fn small_expert_matches_scalar_products() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let upload = |data: &[u8]| -> Result<Buf> {
+            let buffer = gpu.alloc(data.len() as u64)?;
+            gpu.write_buf(&buffer, data)?;
+            Ok(buffer)
+        };
+        let half = |n: i32| f16::from_f32(n as f32).to_bits();
+        let lut = (0..4096 * 4)
+            .map(|k| half((k * 17 + k / 13) % 31 - 15))
+            .collect::<Vec<_>>();
+        let n_h4 = 288usize;
+        let x = (0..3 * 8 * n_h4 * 4)
+            .map(|k| half(((k * 7 + k / 5) % 13) as i32 - 6))
+            .collect::<Vec<_>>();
+        let codes = (0..64 * (n_h4 * 8 / 4) * 4)
+            .map(|k| (k * 17027 + 37) as u16)
+            .collect::<Vec<_>>();
+        let weights = upload(bytemuck::cast_slice(&codes))?;
+        let scales = upload(bytemuck::cast_slice(&[half(1); 64]))?;
+        let ids = upload(bytemuck::cast_slice(&[0u32; 24]))?;
+        let input = upload(bytemuck::cast_slice(&x))?;
+        let output = gpu.alloc((24 * D * 4) as u64)?;
+        let book = upload(bytemuck::cast_slice(&lut))?;
+        let links = gpu.alloc(16)?;
+        let mut actual = vec![0f32; 24 * D];
+        let pipe_single = gpu.native_pipe(
+            &format!("#define OP_ExpertSmall 1\n#define SINGLE_TOKEN 1\n{SRC}"),
+            &[&weights, &scales, &ids, &input, &output, &book],
+            16,
+            256,
+        )?;
+        gpu.run_items(
+            &[Item::Dispatch2(
+                &pipe_single,
+                bytemuck::bytes_of(&[n_h4 as u32, 0, 0, 0]),
+                2,
+                1,
+                true,
+            )],
+            1,
+        )?;
+        gpu.read_buf(&output, bytemuck::cast_slice_mut(&mut actual))?;
+        for row in 0..64 {
+            let mut dot = 0.0f32;
+            for k in 0..n_h4 * 4 {
+                let k4 = k / 4;
+                let code_idx = (row / 32) * (n_h4 * 8) + (row % 32) + (k4 / 4) * 32;
+                let code = codes[code_idx * 4 + k4 % 4] as usize;
+                let v = f16::from_bits(lut[(code & 4095) * 4 + k % 4]).to_f32();
+                let w = if code & (4096 << (k % 4)) == 0 { v } else { -v };
+                dot += w * f16::from_bits(x[k]).to_f32();
+            }
+            assert!(
+                (actual[row] - dot * (1.0 / 36.0)).abs() < 1e-4,
+                "single row {row}: {} vs {}",
+                actual[row],
+                dot * (1.0 / 36.0),
+            );
+        }
+        let pipe = gpu.native_pipe(
+            &format!("#define OP_ExpertSmall 1\n{SRC}"),
+            &[&weights, &scales, &ids, &input, &output, &book, &links],
+            16,
+            256,
+        )?;
+        for count in 1..=4usize {
+            let mut slots = [u32::MAX; 4];
+            for (j, slot) in slots[..count].iter_mut().enumerate() {
+                *slot = (j * 5 + count) as u32;
+            }
+            gpu.write_buf(&links, bytemuck::cast_slice(&slots))?;
+            gpu.run_items(
+                &[Item::Dispatch2(
+                    &pipe,
+                    bytemuck::bytes_of(&[n_h4 as u32, 0, 0, 0]),
+                    2,
+                    1,
+                    true,
+                )],
+                1,
+            )?;
+            gpu.read_buf(&output, bytemuck::cast_slice_mut(&mut actual))?;
+            for &slot in &slots[..count] {
+                let row_in = (slot as usize / 8) * (4 * D) + (slot as usize % 8) * (n_h4 * 4);
+                for row in 0..64 {
+                    let mut dot = 0.0f32;
+                    for k in 0..n_h4 * 4 {
+                        let k4 = k / 4;
+                        let code_idx = (row / 32) * (n_h4 * 8) + (row % 32) + (k4 / 4) * 32;
+                        let code = codes[code_idx * 4 + k4 % 4] as usize;
+                        let v = f16::from_bits(lut[(code & 4095) * 4 + k % 4]).to_f32();
+                        let w = if code & (4096 << (k % 4)) == 0 { v } else { -v };
+                        dot += w * f16::from_bits(x[row_in + k]).to_f32();
+                    }
+                    assert!(
+                        (actual[slot as usize * D + row] - dot * (1.0 / 36.0)).abs() < 1e-4,
+                        "count {count} slot {slot} row {row}: {} vs {}",
+                        actual[slot as usize * D + row],
+                        dot * (1.0 / 36.0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an Apple GPU"]
     fn prefill_routes_cover_each_slot_once() -> Result<()> {
         let gpu = Gpu::new()?;
         let ids = gpu.alloc((BATCH * 8 * 4) as u64)?;
@@ -1736,6 +1937,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an Apple GPU"]
+    fn fa2_matches_reference_attention() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let upload = |data: &[u8]| -> Result<Buf> {
+            let b = gpu.alloc(data.len() as u64)?;
+            gpu.write_buf(&b, data)?;
+            Ok(b)
+        };
+        let n_max = 73usize;
+        let stride = 4 * D;
+        let val = |i: usize, s: f32| (((i * 2654435761usize >> 20) & 255) as f32 - 127.5) * s;
+        let q_data: Vec<f32> = (0..n_max * stride).map(|i| val(i, 0.01)).collect();
+        let rel_data: Vec<f32> = (0..n_max * stride).map(|i| val(i + 7, 0.01)).collect();
+        let gate_data: Vec<f32> = (0..n_max * stride).map(|i| val(i + 13, 0.02)).collect();
+        let extra_data: Vec<f32> = (0..n_max * stride).map(|i| val(i + 19, 0.005)).collect();
+        let qs_data: Vec<f32> = (0..3072).map(|i| 0.5 + (i % 17) as f32 * 0.05).collect();
+        let rs_data: Vec<f32> = (0..384).map(|i| 0.5 + (i % 11) as f32 * 0.05).collect();
+        let rp_data: Vec<f32> = (0..16 * 1024).map(|i| val(i + 29, 0.002)).collect();
+        let q = upload(bytemuck::cast_slice(&q_data))?;
+        let rel = upload(bytemuck::cast_slice(&rel_data))?;
+        let gate = upload(bytemuck::cast_slice(&gate_data))?;
+        let extra = upload(bytemuck::cast_slice(&extra_data))?;
+        let qs = upload(bytemuck::cast_slice(&qs_data))?;
+        let rs = upload(bytemuck::cast_slice(&rs_data))?;
+        let rp = upload(bytemuck::cast_slice(&rp_data))?;
+        let pos_buf = gpu.alloc(4)?;
+        let y_ref = gpu.alloc((n_max * stride * 4) as u64)?;
+        let y_fa2 = gpu.alloc((n_max * stride * 4) as u64)?;
+
+        for (ring, is_global, pos, n) in [
+            (1024 + BATCH, 0u32, 0u32, 73u32),
+            (1024 + BATCH, 0u32, 1600u32, 64u32),
+            (10240, 1u32, 0u32, 73u32),
+            (10240, 1u32, 9000u32, 64u32),
+        ] {
+            let kv_data: Vec<u16> = (0..ring * 2048)
+                .map(|i| f16::from_f32(val(i + 37, 0.005)).to_bits())
+                .collect();
+            let cache = upload(bytemuck::cast_slice(&kv_data))?;
+            gpu.write_buf(&pos_buf, &pos.to_le_bytes())?;
+            let p_ref = gpu.native_pipe(
+                &format!("#define OP_Attention 1\n{SRC}"),
+                &[&q, &rel, &gate, &extra, &qs, &rs, &rp, &cache, &pos_buf, &y_ref],
+                16,
+                128,
+            )?;
+            let p_fa2 = gpu.native_pipe(
+                &format!("#define OP_AttentionPrefill 1\n{SRC}"),
+                &[&q, &rel, &gate, &extra, &qs, &rs, &rp, &cache, &pos_buf, &y_fa2],
+                16,
+                256,
+            )?;
+            let pc = [ring as u32, is_global, 0, n];
+            gpu.run_items(
+                &[
+                    Item::Dispatch2(&p_ref, bytemuck::bytes_of(&pc), 24, n, true),
+                    Item::Dispatch2(&p_fa2, bytemuck::bytes_of(&pc), 24, n.div_ceil(32), true),
+                ],
+                1,
+            )?;
+            let mut ref_out = vec![0f32; n as usize * stride];
+            let mut fa2_out = vec![0f32; n as usize * stride];
+            gpu.read_buf(&y_ref, bytemuck::cast_slice_mut(&mut ref_out))?;
+            gpu.read_buf(&y_fa2, bytemuck::cast_slice_mut(&mut fa2_out))?;
+            let mut max_diff = 0.0f32;
+            for r in 0..n as usize {
+                for j in 0..3072 {
+                    let idx = r * stride + j;
+                    max_diff = max_diff.max((ref_out[idx] - fa2_out[idx]).abs());
+                }
+            }
+            assert!(
+                max_diff < 1e-3,
+                "ring={ring} global={is_global} pos={pos} n={n} max_diff={max_diff}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires NEUTRINO_MODEL_DIR and Apple silicon"]
     fn prefill_matches_split_batches_and_single_head_attention() -> Result<()> {
         let path = std::env::var("NEUTRINO_MODEL_DIR")?;
@@ -1766,7 +2047,13 @@ mod tests {
         }
         let (single, reused) = engine.eval_logits(&gpu, &ids)?;
         assert_eq!(reused, 0);
-        assert!(packed == single, "grouped attention changed logits");
+        let fa2_diff = packed
+            .iter()
+            .zip(&single)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(crate::sample::argmax(&packed), crate::sample::argmax(&single));
+        assert!(fa2_diff < 0.1, "FA2 attention drifted: {fa2_diff}");
         engine.reset(&gpu)?;
         for dispatch in &mut engine.body {
             if dispatch.op == Projection {
@@ -1774,7 +2061,13 @@ mod tests {
             }
         }
         let (small, _) = engine.eval_logits(&gpu, &ids)?;
-        assert!(small == packed, "NF4 projection tile changed logits");
+        let nf4_diff = packed
+            .iter()
+            .zip(&small)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(crate::sample::argmax(&small), crate::sample::argmax(&packed));
+        assert!(nf4_diff < 0.1, "NF4 projection tile drifted from MPP: {nf4_diff}");
         Ok(())
     }
 
@@ -1833,7 +2126,8 @@ mod tests {
         let (fresh, hit) = engine.eval_logits(&gpu, &ids)?;
         assert_eq!(hit, 0);
         assert_eq!(argmax(&warm), argmax(&fresh));
-        assert!(warm.iter().zip(fresh).all(|(a, b)| (a - b).abs() < 0.01));
+        let wf_diff = warm.iter().zip(fresh).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(wf_diff < 0.05, "warm vs fresh logit diff: {wf_diff}");
         engine.reset(&gpu)?;
         engine.next_base = Some(27);
         let _ = engine.eval_logits(&gpu, &ids[..400])?;

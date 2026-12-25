@@ -214,11 +214,47 @@ impl Builder<'_> {
             // or the vocabulary stride selector in the output projections.
             let mut in_head = false;
             for d in &mut self.ops {
+                if d.op == Gather {
+                    continue;
+                }
                 if d.op == Tap && d.push[0] == 3 {
                     in_head = true;
                 }
                 if in_head && matches!(d.op, Nf3 | Nf4 | Dense) {
                     d.push[3] = 1;
+                }
+                if d.op == LinkRoutes {
+                    d.push = [small_route_groups(n), 0, 0, n];
+                    let pipe = &d.wide[0];
+                    items.push(Item::Dispatch2(
+                        pipe,
+                        bytemuck::bytes_of(&d.push),
+                        1,
+                        1,
+                        d.barrier,
+                    ));
+                    continue;
+                }
+                if d.op == Expert {
+                    let pipe = &d.wide[0];
+                    items.push(Item::Dispatch2(
+                        pipe,
+                        bytemuck::bytes_of(&d.push),
+                        72,
+                        small_route_groups(n),
+                        d.barrier,
+                    ));
+                    continue;
+                }
+                if d.op == Unpermute {
+                    items.push(Item::Dispatch2(
+                        &d.wide[0],
+                        bytemuck::bytes_of(&d.push),
+                        d.groups,
+                        n,
+                        d.barrier,
+                    ));
+                    continue;
                 }
                 d.set_rows(n, 1);
                 let pipe = d.wide.get(index).unwrap_or(&d.pipe);
