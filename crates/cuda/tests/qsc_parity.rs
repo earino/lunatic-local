@@ -3392,3 +3392,1652 @@ fn qwen4_vocab_shape_q8p_screen_matches_unscreened_argmax() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn qsc_nvfp4_smallm128_w4a4_and_w4a16_m1_to_192_parity() -> Result<()> {
+    assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm121a, 68));
+    assert!(QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 68));
+    assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 32));
+    assert!(!QscLinear::nvfp4_rep_needs_q8(Sm::Sm120a, 256));
+    assert!(QscLinear::nvfp4_rep_needs_q8(Sm::Sm86, 16));
+
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        if arch == "sm_120a" || arch == "sm_121a" {
+            let mut names = HashSet::new();
+            for &(_, bytes) in tbl {
+                names.extend(cubin_kernel_names(bytes)?);
+            }
+            for req in [
+                "qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120",
+                "qsc_gemm_nvfp4_w4a4_rep_m64_sm120",
+                "qsc_gemm_nvfp4_w4a16_rep_m64_sm120",
+            ] {
+                assert!(names.contains(req), "{arch} missing {req}");
+            }
+        }
+    }
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let tsc = 0.03125f32;
+    let ms = [1usize, 7, 16, 17, 24, 32, 48, 64, 96, 128, 192];
+    let max_m = *ms.iter().max().unwrap();
+    let tmp = tempfile::tempdir()?;
+
+    for &(rows, cols) in &[(384usize, 256usize), (320, 256), (320, 512)] {
+        let gp = tmp.path().join(format!("nvfp4_sm128_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_sm128_{rows}x{cols}.qsc"));
+        let nb = (rows * cols) / 64;
+        let raw = finite_quant_blocks(Canonical::Nvfp4, nb, (rows * 31 + cols) as u64 + 0x4E56_4650);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let entry = sc.tensor("w.weight").unwrap();
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let x_bf: Vec<u16> = (0..max_m * cols)
+            .map(|i| {
+                let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let x_f32: Vec<f32> = x_bf.iter().map(|&b| bf16::from_bits(b).to_f32()).collect();
+        let mut cpu_ref = vec![0.0f32; max_m * rows];
+        for t in 0..max_m {
+            let row_ref = gemv_ref_f32(
+                entry.canonical,
+                sc.codes(entry),
+                sc.params(entry),
+                rows as u64,
+                cols as u64,
+                &x_f32[t * cols..(t + 1) * cols],
+            );
+            for r in 0..rows {
+                cpu_ref[t * rows + r] = row_ref[r] * tsc;
+            }
+        }
+
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+        let d_xq8 = DeviceBuffer::alloc(&ctx, max_m * cols)?;
+        let d_xds = DeviceBuffer::alloc(&ctx, max_m * (cols / 16) * 8)?;
+        let d_out = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_splitk = DeviceBuffer::alloc(&ctx, 16 * 1024 * 1024)?;
+
+        for &m in &ms {
+            let need_q8 = QscLinear::nvfp4_rep_needs_q8(sm, m);
+            let (q8_ptr, ds_ptr) = if need_q8 {
+                let mut qa = cuda::params::QscQuantXArgs {
+                    x_bf16: d_xbf.ptr(),
+                    x_q8: d_xq8.ptr(),
+                    x_ds: d_xds.ptr(),
+                    rows: m as i32,
+                    cols: cols as i32,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_quant_x_q8_1_16",
+                        &LaunchConfig::new([m as u32, 1, 1], [128, 1, 1], &stream),
+                        &mut qa,
+                    )?;
+                }
+                (d_xq8.ptr(), d_xds.ptr())
+            } else {
+                (0, 0)
+            };
+
+            let sk_scratch = Some((d_splitk.ptr(), d_splitk.len()));
+            for &allow_w4a4 in &[true, false] {
+                if allow_w4a4 {
+                    let (x_fp4_ptr, x_sf_ptr) = lin
+                        .nvfp4_w4a4_prequant_layout(&kernels, m, sk_scratch)
+                        .expect("expected Some prequant layout");
+                    let m_pad8 = (m + 7) & !7;
+                    let mut qa_fp4 = cuda::params::QscQuantXArgs {
+                        x_bf16: d_xbf.ptr(),
+                        x_q8: x_fp4_ptr,
+                        x_ds: x_sf_ptr,
+                        rows: m as i32,
+                        cols: cols as i32,
+                    };
+                    unsafe {
+                        kernels.launch(
+                            "qsc_quant_x_nvfp4_sm120",
+                            &LaunchConfig::new([m_pad8 as u32, 1, 1], [128, 1, 1], &stream),
+                            &mut qa_fp4,
+                        )?;
+                    }
+                    d_out.zero()?;
+                    lin.launch_prequant_w4a4(
+                        &kernels,
+                        &stream,
+                        u64::MAX,
+                        0,
+                        0,
+                        d_out.ptr(),
+                        m,
+                        1,
+                        0.0,
+                        0,
+                        true,
+                        sk_scratch,
+                    )?;
+                    stream.synchronize()?;
+                    let mut preq_got = vec![0.0f32; m * rows];
+                    d_out.read(0, bytemuck::cast_slice_mut(&mut preq_got))?;
+
+                    d_out.zero()?;
+                    lin.launch_prequant_w4a4(
+                        &kernels,
+                        &stream,
+                        d_xbf.ptr(),
+                        q8_ptr,
+                        ds_ptr,
+                        d_out.ptr(),
+                        m,
+                        1,
+                        0.0,
+                        0,
+                        true,
+                        sk_scratch,
+                    )?;
+                    stream.synchronize()?;
+                    let mut got = vec![0.0f32; m * rows];
+                    d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+                    assert_eq!(preq_got, got, "prequant u64::MAX mismatch at rows={rows} cols={cols} m={m}");
+
+                    if m <= 127 {
+                        d_out.zero()?;
+                        let mut la_sm128 = cuda::params::QscLinearArgs {
+                            codes: lin.codes.ptr(),
+                            params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                            x: x_fp4_ptr,
+                            x_q8_ds: x_sf_ptr,
+                            tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            out: d_out.ptr(),
+                            m: m as i32,
+                            n: rows as i32,
+                            k: cols as i32,
+                            fmt: lin.fmt,
+                            mode: 1 | (1 << 8),
+                            softcap: 0.0,
+                            unpadded_n: 0,
+                            x_is_q8: 0,
+                        };
+                        unsafe {
+                            kernels.launch(
+                                "qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120",
+                                &LaunchConfig::new(
+                                    [(rows as u32).div_ceil(128), (m as u32).div_ceil(32), 1],
+                                    [256, 1, 1],
+                                    &stream,
+                                ),
+                                &mut la_sm128,
+                            )?;
+                        }
+                        stream.synchronize()?;
+                        let mut sm128_got = vec![0.0f32; m * rows];
+                        d_out.read(0, bytemuck::cast_slice_mut(&mut sm128_got))?;
+                        for i in 0..(m * rows) {
+                            let d = (sm128_got[i] - preq_got[i]).abs();
+                            assert!(
+                                d < 1e-4,
+                                "smallm128 vs default W4A4 mismatch at rows={rows} cols={cols} m={m} idx={i}: {} vs {}",
+                                sm128_got[i],
+                                preq_got[i]
+                            );
+                        }
+                    }
+                    if (33..=64).contains(&m) && sm != Sm::Sm121a {
+                        d_out.zero()?;
+                        let mut la_m64 = cuda::params::QscLinearArgs {
+                            codes: lin.codes.ptr(),
+                            params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                            x: x_fp4_ptr,
+                            x_q8_ds: x_sf_ptr,
+                            tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            out: d_out.ptr(),
+                            m: m as i32,
+                            n: rows as i32,
+                            k: cols as i32,
+                            fmt: lin.fmt,
+                            mode: 1 | (1 << 8),
+                            softcap: 0.0,
+                            unpadded_n: 0,
+                            x_is_q8: 0,
+                        };
+                        unsafe {
+                            kernels.launch(
+                                "qsc_gemm_nvfp4_w4a4_rep_m64_sm120",
+                                &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                                &mut la_m64,
+                            )?;
+                        }
+                        stream.synchronize()?;
+                        let mut m64_got = vec![0.0f32; m * rows];
+                        d_out.read(0, bytemuck::cast_slice_mut(&mut m64_got))?;
+                        for i in 0..(m * rows) {
+                            let d = (m64_got[i] - preq_got[i]).abs();
+                            assert!(
+                                d < 1e-4,
+                                "m64 vs default W4A4 mismatch at rows={rows} cols={cols} m={m} idx={i}: {} vs {}",
+                                m64_got[i],
+                                preq_got[i]
+                            );
+                        }
+                    }
+
+                    let mut dot = 0.0f64;
+                    let mut na = 0.0f64;
+                    let mut nb_s = 0.0f64;
+                    for i in 0..(m * rows) {
+                        let a = got[i] as f64;
+                        let b = cpu_ref[i] as f64;
+                        assert!(a.is_finite(), "non-finite output at rows={rows} cols={cols} m={m} w4a4=true idx={i}");
+                        dot += a * b;
+                        na += a * a;
+                        nb_s += b * b;
+                    }
+                    let cos = dot / (na.sqrt() * nb_s.sqrt()).max(1e-30);
+                    assert!(
+                        cos >= 0.995,
+                        "NVFP4 rep W4A4 parity failed (rows={rows}, cols={cols}, m={m}): cos={cos:.6} < 0.995"
+                    );
+                    continue;
+                }
+                d_out.zero()?;
+                lin.launch_prequant_w4a4(
+                    &kernels,
+                    &stream,
+                    d_xbf.ptr(),
+                    q8_ptr,
+                    ds_ptr,
+                    d_out.ptr(),
+                    m,
+                    1,
+                    0.0,
+                    0,
+                    allow_w4a4,
+                    sk_scratch,
+                )?;
+                stream.synchronize()?;
+                let mut got = vec![0.0f32; m * rows];
+                d_out.read(0, bytemuck::cast_slice_mut(&mut got))?;
+
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb_s = 0.0f64;
+                for i in 0..(m * rows) {
+                    let a = got[i] as f64;
+                    let b = cpu_ref[i] as f64;
+                    assert!(a.is_finite(), "non-finite output at rows={rows} cols={cols} m={m} w4a4={allow_w4a4} idx={i}");
+                    dot += a * b;
+                    na += a * a;
+                    nb_s += b * b;
+                }
+                let cos = dot / (na.sqrt() * nb_s.sqrt()).max(1e-30);
+                let is_mxfp8 = if sm == Sm::Sm121a { m >= 65 } else { m >= 256 };
+                let min_cos = if allow_w4a4 {
+                    0.995
+                } else if is_mxfp8 {
+                    0.999
+                } else {
+                    0.9999
+                };
+                assert!(
+                    cos >= min_cos,
+                    "NVFP4 rep parity failed (rows={rows}, cols={cols}, m={m}, w4a4={allow_w4a4}): cos={cos:.6} < {min_cos}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_imma32_m32_tc_swap_ab_matches_m1_across_quants() -> Result<()> {
+    let req_m32 = [
+        "qsc_gemm_imma32_iq4xs_m32_tc",
+        "qsc_gemm_imma32_q4k_m32_tc",
+        "qsc_gemm_imma32_q5k_m32_tc",
+        "qsc_gemm_imma32_q6k_m32_tc",
+        "qsc_gemm_imma32_q8_m32_tc",
+        "qsc_gemm_imma32_iq4nl_m32_tc",
+        "qsc_gemm_imma32_q5_0_m32_tc",
+        "qsc_gemm_imma32_q4_0_m32_tc",
+        "qsc_gemm_imma32_q5_1_m32_tc",
+        "qsc_gemm_imma32_iq1s_m32_tc",
+        "qsc_gemm_imma32_iq1m_m32_tc",
+        "qsc_gemm_imma32_iq2xxs_m32_tc",
+        "qsc_gemm_imma32_iq2xs_m32_tc",
+        "qsc_gemm_imma32_iq2s_m32_tc",
+        "qsc_gemm_imma32_iq3xxs_m32_tc",
+        "qsc_gemm_imma32_iq3s_m32_tc",
+        "qsc_gemm_imma32_q2k_m32_tc",
+        "qsc_gemm_imma32_q3k_m32_tc",
+    ];
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        for req in req_m32 {
+            assert!(names.contains(req), "{arch} missing {req}");
+        }
+    }
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_imma_s8() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cols = 256usize;
+    let max_m = 32usize;
+    let quants = [
+        Canonical::Q4K,
+        Canonical::Iq4Xs,
+        Canonical::Q8,
+        Canonical::Iq2Xxs,
+        Canonical::Iq2S,
+        Canonical::Q6K,
+    ];
+    let x_bf: Vec<u16> = (0..max_m * cols)
+        .map(|i| bf16::from_f32((((i * 97 + 19) % 503) as f32 - 251.0) * 0.004).to_bits())
+        .collect();
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+    let d_xq8 = DeviceBuffer::alloc(&ctx, max_m * cols)?;
+    let d_xds = DeviceBuffer::alloc(&ctx, max_m * (cols / 16) * 8)?;
+    let mut qa = cuda::params::QscQuantXArgs {
+        x_bf16: d_xbf.ptr(),
+        x_q8: d_xq8.ptr(),
+        x_ds: d_xds.ptr(),
+        rows: max_m as i32,
+        cols: cols as i32,
+    };
+    unsafe {
+        kernels.launch(
+            "qsc_quant_x_q8_1_16",
+            &LaunchConfig::new([max_m as u32, 1, 1], [128, 1, 1], &stream),
+            &mut qa,
+        )?;
+    }
+
+    let d_ref = DeviceBuffer::alloc(&ctx, max_m * 264 * 4)?;
+    let d_got = DeviceBuffer::alloc(&ctx, max_m * 264 * 4)?;
+    let tmp = tempfile::tempdir()?;
+
+    for &rows in &[256usize, 264] {
+        for (qi, &fmt) in quants.iter().enumerate() {
+            let gp = tmp.path().join(format!("m32_tc_{rows}_{qi}.gguf"));
+            let sp = tmp.path().join(format!("m32_tc_{rows}_{qi}.qsc"));
+            let nb = (rows * cols) / fmt.ggml().block_elems() as usize;
+            let raw = finite_quant_blocks(fmt, nb, 0x32_5443 + (rows as u64) * 13 + (qi as u64) * 997);
+            make_gguf(&gp, &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(fmt), raw)]);
+            let g = gguf::Gguf::open(&gp)?;
+            sidecar::build(&g, &sp, 4096)?;
+            let sc = sidecar::Sidecar::open(&sp)?;
+            let lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(0.75), false)?;
+
+            d_ref.zero()?;
+            for t in 0..max_m {
+                lin.launch_prequant_ex(
+                    &kernels,
+                    &stream,
+                    d_xbf.ptr() + (t * cols * 2) as u64,
+                    d_xq8.ptr() + (t * cols) as u64,
+                    d_xds.ptr() + (t * (cols / 16) * 8) as u64,
+                    d_ref.ptr() + (t * rows * 4) as u64,
+                    1,
+                    1,
+                    0.0,
+                    0,
+                    None,
+                )?;
+            }
+            stream.synchronize()?;
+            let mut h_ref = vec![0.0f32; max_m * rows];
+            d_ref.read(0, bytemuck::cast_slice_mut(&mut h_ref))?;
+
+            for &m in &[17usize, 24, 32] {
+                d_got.zero()?;
+                lin.launch_prequant_ex(
+                    &kernels,
+                    &stream,
+                    d_xbf.ptr(),
+                    d_xq8.ptr(),
+                    d_xds.ptr(),
+                    d_got.ptr(),
+                    m,
+                    1,
+                    0.0,
+                    0,
+                    None,
+                )?;
+                stream.synchronize()?;
+                let mut h_got = vec![0.0f32; m * rows];
+                d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+
+                let mut max_diff = 0.0f32;
+                for i in 0..(m * rows) {
+                    max_diff = max_diff.max((h_got[i] - h_ref[i]).abs());
+                }
+                assert!(
+                    max_diff < 1e-3,
+                    "_m32_tc vs M=1 mismatch for {fmt:?} rows={rows} M={m}: max_diff={max_diff}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_nvfp4_smallm64_bit_exact_vs_smallm() -> Result<()> {
+    assert!(!cuda::CUBIN_TABLES.is_empty());
+    for &(arch, tbl) in cuda::CUBIN_TABLES {
+        let mut names = HashSet::new();
+        for &(_, bytes) in tbl {
+            names.extend(cubin_kernel_names(bytes)?);
+        }
+        assert!(
+            names.contains("qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120"),
+            "{arch} missing qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120"
+        );
+    }
+
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let tsc = 0.03125f32;
+    let ms = [1usize, 8, 16, 24, 32];
+    let max_m = *ms.iter().max().unwrap();
+    let shapes = [
+        (256usize, 256usize),
+        (272, 256),
+        (304, 256),
+        (320, 256),
+        (6656, 6656),
+        (8704, 6656),
+    ];
+    let tmp = tempfile::tempdir()?;
+
+    for &(rows, cols) in &shapes {
+        let gp = tmp.path().join(format!("nvfp4_sm64_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_sm64_{rows}x{cols}.qsc"));
+        let nb = (rows * cols) / 64;
+        let raw = finite_quant_blocks(Canonical::Nvfp4, nb, (rows * 37 + cols) as u64 + 0x534D_3634);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let x_bf: Vec<u16> = (0..max_m * cols)
+            .map(|i| {
+                let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+        let d_splitk = DeviceBuffer::alloc(&ctx, 16 * 1024 * 1024)?;
+        let d_ref = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_got = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let d_partials = DeviceBuffer::alloc(&ctx, 2 * max_m * rows * 4)?;
+        let d_sk2 = DeviceBuffer::alloc(&ctx, max_m * rows * 4)?;
+        let sk_scratch = Some((d_splitk.ptr(), d_splitk.len()));
+
+        let n_b64_q = cols / 64;
+        let q_threads = if n_b64_q <= 128 {
+            128u32
+        } else if n_b64_q <= 256 {
+            256u32
+        } else if n_b64_q <= 320 {
+            320u32
+        } else {
+            512u32
+        };
+
+        for &m in &ms {
+            let (x_fp4_ptr, x_sf_ptr) = lin
+                .nvfp4_w4a4_prequant_layout(&kernels, m, sk_scratch)
+                .expect("expected Some prequant layout");
+            let m_pad8 = (m + 7) & !7;
+            let mut qa_fp4 = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: x_fp4_ptr,
+                x_ds: x_sf_ptr,
+                rows: m as i32,
+                cols: cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_nvfp4_sm120",
+                    &LaunchConfig::new([m_pad8 as u32, 1, 1], [q_threads, 1, 1], &stream),
+                    &mut qa_fp4,
+                )?;
+            }
+
+            d_ref.zero()?;
+            let mut la_ref = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: x_fp4_ptr,
+                x_q8_ds: x_sf_ptr,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: d_ref.ptr(),
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 1 | (1 << 8),
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                    &mut la_ref,
+                )?;
+            }
+
+            d_got.zero()?;
+            let mut la_got = cuda::params::QscLinearArgs {
+                out: d_got.ptr(),
+                ..la_ref
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(64), 1, 1], [128, 1, 1], &stream),
+                    &mut la_got,
+                )?;
+            }
+
+            d_partials.zero()?;
+            d_sk2.zero()?;
+            let mut la_sk2 = cuda::params::QscLinearArgs {
+                out: d_partials.ptr(),
+                mode: 1 | (2 << 8),
+                ..la_ref
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(64), 1, 2], [128, 1, 1], &stream),
+                    &mut la_sk2,
+                )?;
+            }
+            let total = (m * rows) as i32;
+            let mut ra = cuda::params::QscSplitKReduceArgs {
+                partials: d_partials.ptr(),
+                out: d_sk2.ptr(),
+                total_elems: total,
+                split_k: 2,
+                mode: 1,
+                unpadded_n: 0,
+                n: rows as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                    &mut ra,
+                )?;
+            }
+
+            stream.synchronize()?;
+            let mut h_ref = vec![0.0f32; m * rows];
+            let mut h_got = vec![0.0f32; m * rows];
+            let mut h_sk2 = vec![0.0f32; m * rows];
+            d_ref.read(0, bytemuck::cast_slice_mut(&mut h_ref))?;
+            d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+            d_sk2.read(0, bytemuck::cast_slice_mut(&mut h_sk2))?;
+
+            let mut max_abs_diff = 0.0f32;
+            let mut max_sk2_diff = 0.0f32;
+            for i in 0..(m * rows) {
+                assert!(h_got[i].is_finite(), "non-finite smallm64 output at rows={rows} cols={cols} m={m} idx={i}");
+                assert!(h_sk2[i].is_finite(), "non-finite smallm64 sk=2 output at rows={rows} cols={cols} m={m} idx={i}");
+                max_abs_diff = max_abs_diff.max((h_got[i] - h_ref[i]).abs());
+                max_sk2_diff = max_sk2_diff.max((h_sk2[i] - h_got[i]).abs());
+            }
+            assert_eq!(
+                max_abs_diff, 0.0,
+                "smallm64 vs smallm not bit-exact at rows={rows} cols={cols} m={m}: max_abs_diff={max_abs_diff}"
+            );
+            assert!(
+                max_sk2_diff < 1e-3,
+                "smallm64 sk=2 vs sk=1 mismatch at rows={rows} cols={cols} m={m}: max_sk2_diff={max_sk2_diff}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_nvfp4_sm121a_sk_band_forces_sk1_on_48_to_143_ctas() {
+    use cuda::qsc_cuda::sm121a_sk_band;
+
+    // GB10 (`sm_count = 48`): opt-in `W4A4` `smallm64` `[48, 144)` band forces `sk = 1`.
+    assert_eq!(sm121a_sk_band(48, 48, 8, 4), 1);
+    assert_eq!(sm121a_sk_band(48, 64, 8, 2), 1);
+    assert_eq!(sm121a_sk_band(48, 104, 8, 2), 1); // ffn_down W4A4 smallm64 (gn64 = 104 across M=1..=64)
+    assert_eq!(sm121a_sk_band(48, 136, 8, 2), 1); // 8704-row W4A4 smallm64 (gn64 = 136 across M=1..=64)
+    assert_eq!(sm121a_sk_band(48, 143, 8, 2), 1);
+
+    // Below `sm_count` and `>= 3 * sm_count` preserve `sk_raw`.
+    assert_eq!(sm121a_sk_band(48, 47, 8, 2), 2);
+    assert_eq!(sm121a_sk_band(48, 144, 8, 2), 2);
+    assert_eq!(sm121a_sk_band(48, 208, 8, 2), 2); // ffn_down W4A4 default smallm (gn32 = 208 across M=1..=64)
+
+    // Discrete-class `sm_count` (`170`, `ctas = 68 < sm_count`) preserves `sk_raw`.
+    assert_eq!(sm121a_sk_band(170, 68, 8, 4), 4);
+}
+
+#[test]
+fn qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if sm != Sm::Sm121a {
+        eprintln!("skipping qsc_nvfp4_smallm64_dispatch_sk1_on_gb10_rows: device sm={sm:?} != Sm121a");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let cols = 6656usize;
+    let tsc = 0.03125f32;
+    let max_m = 64usize;
+    let tmp = tempfile::tempdir()?;
+
+    unsafe {
+        std::env::remove_var("LUNATIC_W4A4_SMALLM64");
+        std::env::remove_var("LUNATIC_NO_W4A4_SMALLM64");
+    }
+
+    let x_bf: Vec<u16> = (0..max_m * cols)
+        .map(|i| {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            bf16::from_f32(v).to_bits()
+        })
+        .collect();
+    let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+    d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+    for &rows in &[6656usize, 8704usize] {
+        let gp = tmp.path().join(format!("nvfp4_gb10_sk1_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("nvfp4_gb10_sk1_{rows}x{cols}.qsc"));
+        let nb = (rows * cols) / 64;
+        let raw = finite_quant_blocks(Canonical::Nvfp4, nb, (rows * 53 + cols) as u64 + 0x4742_3130);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        // 1. Default W4A16 (`allow_w4a4_sm120 = false`, `gn128` in `{52, 68}`): preserves Round-2 `sk = 2`
+        //    (writes Split-K partials and matches `sk = 2` reference).
+        for &m in &[1usize, 32usize] {
+            let plane = m * rows * 4;
+            let d_part_ref = DeviceBuffer::alloc(&ctx, plane * 2)?;
+            d_part_ref.zero()?;
+            let d_ref_w4a16 = DeviceBuffer::alloc(&ctx, plane)?;
+            d_ref_w4a16.zero()?;
+            let mut la_ref16 = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: d_xbf.ptr(),
+                x_q8_ds: 0,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: d_part_ref.ptr(),
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 1 | (2 << 8),
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120",
+                    &LaunchConfig::new([(rows as u32).div_ceil(128), 1, 2], [256, 1, 1], &stream),
+                    &mut la_ref16,
+                )?;
+            }
+            let total = (m * rows) as i32;
+            let mut ra16 = cuda::params::QscSplitKReduceArgs {
+                partials: d_part_ref.ptr(),
+                out: d_ref_w4a16.ptr(),
+                total_elems: total,
+                split_k: 2,
+                mode: 1,
+                unpadded_n: 0,
+                n: rows as i32,
+                softcap: 0.0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_splitk_reduce_f32",
+                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                    &mut ra16,
+                )?;
+            }
+
+            let poison = vec![0xA5u8; plane * 2];
+            let d_sk_poison = DeviceBuffer::alloc(&ctx, plane * 4)?;
+            d_sk_poison.write(0, &poison)?;
+            let d_got_poison = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_poison.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_poison.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                false,
+                Some((d_sk_poison.ptr(), d_sk_poison.len())),
+            )?;
+            stream.synchronize()?;
+
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_poison.read(0, &mut after_poison)?;
+            assert!(
+                after_poison.iter().any(|&b| b != 0xA5),
+                "W4A16 rows={rows} m={m} expected default sk=2 partials write on Sm121a"
+            );
+            let mut h_ref16 = vec![0.0f32; m * rows];
+            let mut h_got_p = vec![0.0f32; m * rows];
+            d_ref_w4a16.read(0, bytemuck::cast_slice_mut(&mut h_ref16))?;
+            d_got_poison.read(0, bytemuck::cast_slice_mut(&mut h_got_p))?;
+            assert_eq!(h_got_p, h_ref16, "W4A16 rows={rows} m={m} mismatch vs sk=2 reference");
+        }
+
+        // 2. Default W4A4 (`LUNATIC_W4A4_SMALLM64` unset): `ctas_for_sk = gn32` (`208` / `272`)
+        //    preserves Round-2 `smallm` + `sk = 2` consistently across `m = 1` and `m = 64`.
+        let mut h_def_m1 = vec![0.0f32; rows];
+        for &m in &[1usize, 64usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+            let d_sk_def = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+            let poison = vec![0xA5u8; plane * 2];
+            d_sk_def.write(x_need, &poison)?;
+            let d_got_def = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_def.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_def.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_def.ptr(), d_sk_def.len())),
+            )?;
+            stream.synchronize()?;
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_def.read(x_need, &mut after_poison)?;
+            assert!(
+                after_poison.iter().any(|&b| b != 0xA5),
+                "default W4A4 rows={rows} m={m} expected Round-2 sk=2 partials write"
+            );
+            let mut h_got_def = vec![0.0f32; m * rows];
+            d_got_def.read(0, bytemuck::cast_slice_mut(&mut h_got_def))?;
+            if m == 1 {
+                h_def_m1.copy_from_slice(&h_got_def[..rows]);
+            } else {
+                assert_eq!(
+                    &h_got_def[..rows],
+                    &h_def_m1[..],
+                    "default W4A4 rows={rows} m=64 row 0 diverged from m=1"
+                );
+            }
+        }
+
+        // 3. Opt-in W4A4 `smallm64` (`LUNATIC_W4A4_SMALLM64=1`, `gn64` in `{104, 136}` -> `[48, 144)` -> `sk = 1`
+        //    across `M = 1..=64`): partials sentinel stays `0xA5` at `m = 1`, `m = 32`, AND `m = 64`, `m <= 32` is
+        //    bit-exact vs `smallm` (`sk = 1`), `m = 64` row 0 is bit-exact vs `m = 1`, and `x_need + plane` succeeds.
+        struct OptInGuard;
+        impl Drop for OptInGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    std::env::remove_var("LUNATIC_W4A4_SMALLM64");
+                    std::env::remove_var("LUNATIC_NO_W4A4_SMALLM64");
+                }
+            }
+        }
+        unsafe { std::env::set_var("LUNATIC_W4A4_SMALLM64", "1") };
+        let _g_in = OptInGuard;
+
+        let mut h_m1_row0 = vec![0.0f32; rows];
+        for &m in &[1usize, 32usize, 64usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+
+            let d_sk_ample = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+            let poison = vec![0xA5u8; plane * 4];
+            d_sk_ample.write(x_need, &poison)?;
+            let d_got = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_ample.ptr(), d_sk_ample.len())),
+            )?;
+
+            let d_sk_tight = DeviceBuffer::alloc(&ctx, x_need + plane)?;
+            let d_got_tight = DeviceBuffer::alloc(&ctx, plane)?;
+            d_got_tight.zero()?;
+            lin.launch_prequant_w4a4(
+                &kernels,
+                &stream,
+                d_xbf.ptr(),
+                0,
+                0,
+                d_got_tight.ptr(),
+                m,
+                1,
+                0.0,
+                0,
+                true,
+                Some((d_sk_tight.ptr(), d_sk_tight.len())),
+            )?;
+
+            if m <= 32 {
+                let d_ref = DeviceBuffer::alloc(&ctx, plane)?;
+                d_ref.zero()?;
+                let mut la_ref = cuda::params::QscLinearArgs {
+                    codes: lin.codes.ptr(),
+                    params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                    x: d_sk_ample.ptr(),
+                    x_q8_ds: d_sk_ample.ptr() + fp4_bytes as u64,
+                    tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                    out: d_ref.ptr(),
+                    m: m as i32,
+                    n: rows as i32,
+                    k: cols as i32,
+                    fmt: lin.fmt,
+                    mode: 1 | (1 << 8),
+                    softcap: 0.0,
+                    unpadded_n: 0,
+                    x_is_q8: 0,
+                };
+                unsafe {
+                    kernels.launch(
+                        "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
+                        &LaunchConfig::new([(rows as u32).div_ceil(32), 1, 1], [64, 1, 1], &stream),
+                        &mut la_ref,
+                    )?;
+                }
+                stream.synchronize()?;
+                let mut h_ref = vec![0.0f32; m * rows];
+                let mut h_got = vec![0.0f32; m * rows];
+                let mut h_tight = vec![0.0f32; m * rows];
+                d_ref.read(0, bytemuck::cast_slice_mut(&mut h_ref))?;
+                d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+                d_got_tight.read(0, bytemuck::cast_slice_mut(&mut h_tight))?;
+                assert_eq!(h_got, h_ref, "W4A4 rows={rows} m={m} not bit-exact vs smallm sk=1");
+                assert_eq!(h_tight, h_ref, "W4A4 rows={rows} m={m} tight plane*1 scratch not bit-exact vs smallm sk=1");
+                if m == 1 {
+                    h_m1_row0.copy_from_slice(&h_got[..rows]);
+                }
+            } else {
+                stream.synchronize()?;
+                let mut h_got = vec![0.0f32; m * rows];
+                let mut h_tight = vec![0.0f32; m * rows];
+                d_got.read(0, bytemuck::cast_slice_mut(&mut h_got))?;
+                d_got_tight.read(0, bytemuck::cast_slice_mut(&mut h_tight))?;
+                assert_eq!(h_got, h_tight, "W4A4 rows={rows} m={m} tight plane*1 scratch mismatch");
+                assert_eq!(
+                    &h_got[..rows],
+                    &h_m1_row0[..],
+                    "W4A4 rows={rows} m=64 row 0 diverged from m=1 (Split-K sk must match across M=1 and M=64)"
+                );
+            }
+
+            let mut after_poison = vec![0u8; poison.len()];
+            d_sk_ample.read(x_need, &mut after_poison)?;
+            assert!(
+                after_poison.iter().all(|&b| b == 0xA5),
+                "opt-in LUNATIC_W4A4_SMALLM64=1 rows={rows} m={m} touched split-K partials buffer (expected sk=1)"
+            );
+        }
+
+        // 4. `LUNATIC_NO_W4A4_SMALLM64=1` overrides `LUNATIC_W4A4_SMALLM64=1` back to `sk = 2`.
+        unsafe { std::env::set_var("LUNATIC_NO_W4A4_SMALLM64", "1") };
+        let m = 1usize;
+        let m_pad8 = 8usize;
+        let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+        let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+        let x_need = fp4_bytes + sf_and_outer;
+        let plane = m * rows * 4;
+        let d_sk_opt = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+        let poison = vec![0xA5u8; plane * 2];
+        d_sk_opt.write(x_need, &poison)?;
+        let d_got_opt = DeviceBuffer::alloc(&ctx, plane)?;
+        d_got_opt.zero()?;
+        lin.launch_prequant_w4a4(
+            &kernels,
+            &stream,
+            d_xbf.ptr(),
+            0,
+            0,
+            d_got_opt.ptr(),
+            m,
+            1,
+            0.0,
+            0,
+            true,
+            Some((d_sk_opt.ptr(), d_sk_opt.len())),
+        )?;
+        stream.synchronize()?;
+        let mut after_poison = vec![0u8; poison.len()];
+        d_sk_opt.read(x_need, &mut after_poison)?;
+        assert!(
+            after_poison.iter().any(|&b| b != 0xA5),
+            "LUNATIC_NO_W4A4_SMALLM64=1 override rows={rows} expected sk=2 partials write"
+        );
+        drop(_g_in);
+    }
+    Ok(())
+}
+
+#[test]
+fn qsc_w4a4_128x128_l2_swizzle_and_3stage_bit_exact() -> Result<()> {
+    if !has_cuda_gpu() {
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping qsc_w4a4_128x128_l2_swizzle_and_3stage_bit_exact: device sm={sm:?} lacks NVFP4 OMMA");
+        return Ok(());
+    }
+    let ctx = Context::primary(&dev)?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    struct L2SwizzleEnvGuard;
+    impl Drop for L2SwizzleEnvGuard {
+        fn drop(&mut self) {
+            unsafe {
+                std::env::remove_var("LUNATIC_NO_L2_SWIZZLE");
+            }
+        }
+    }
+    let _env_guard = L2SwizzleEnvGuard;
+    unsafe {
+        std::env::remove_var("LUNATIC_NO_L2_SWIZZLE");
+    }
+
+    fn fast_nvfp4_blocks(n_blocks: usize, seed: u64) -> Vec<u8> {
+        const PERIOD: usize = 65_521; // prime -> non-periodic across 6656/8704/19968/39936 rows
+        let base = finite_quant_blocks(Canonical::Nvfp4, n_blocks.min(PERIOD), seed);
+        if n_blocks <= PERIOD {
+            return base;
+        }
+        let total_bytes = n_blocks * 36;
+        let mut out = Vec::with_capacity(total_bytes);
+        while out.len() < total_bytes {
+            let take = (total_bytes - out.len()).min(base.len());
+            out.extend_from_slice(&base[..take]);
+        }
+        out
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            let xf = x as f64;
+            let yf = y as f64;
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+    }
+
+    let tsc = 0.03125f32;
+    let tmp = tempfile::tempdir()?;
+
+    // 1. Small/edge `K` (`64, 128, 192, 256, 512` -> `n_b64 = 1, 2, 3, 4, 8`) across non-multiple & multi-group
+    //    `(M, N)` (`M = 128, 300, 600, 1100`, `N = 560, 640`), both `BF16` (`base_mode == 0`) and
+    //    `FP32` (`base_mode == 1`) epilogues, and explicit `split_k = 1` & `split_k = 2`.
+    let mut edge_fnv1a: u64 = 0xcbf2_9ce4_8422_2325;
+    for &(rows, cols) in &[
+        (560usize, 64usize),
+        (560usize, 128usize),
+        (560usize, 192usize),
+        (560usize, 256usize),
+        (640usize, 512usize),
+    ] {
+        let gp = tmp.path().join(format!("w4a4_edge_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("w4a4_edge_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 97 + cols) as u64 + 0x3132_3858);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let max_m = 1100usize;
+        let mut x_bf = Vec::with_capacity(max_m * cols);
+        let mut x_f32 = Vec::with_capacity(max_m * cols);
+        for i in 0..max_m * cols {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            let b = bf16::from_f32(v);
+            x_bf.push(b.to_bits());
+            x_f32.push(b.to_f32());
+        }
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        for &m in &[128usize, 300usize, 600usize, 1100usize] {
+            let m_pad8 = (m + 7) & !7;
+            let fp4_bytes = (m_pad8 * (cols / 2) + 255) & !255;
+            let sf_and_outer = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let x_need = fp4_bytes + sf_and_outer;
+            let plane = m * rows * 4;
+            let d_scratch = DeviceBuffer::alloc(&ctx, x_need + plane * 4)?;
+
+            // Populate quantized X once via QscLinear (`M >= 128` always runs 128x128 W4A4).
+            for &base_mode in &[0i32, 1i32] {
+                let out_bytes = if base_mode == 0 { m * rows * 2 } else { m * rows * 4 };
+                let d_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                let d_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+
+                unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                d_swz.zero()?;
+                lin.launch_prequant_w4a4(
+                    &kernels, &stream, d_xbf.ptr(), 0, 0, d_swz.ptr(), m, base_mode, 0.0, 0, true,
+                    Some((d_scratch.ptr(), d_scratch.len())),
+                )?;
+
+                unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                d_noswz.zero()?;
+                lin.launch_prequant_w4a4(
+                    &kernels, &stream, d_xbf.ptr(), 0, 0, d_noswz.ptr(), m, base_mode, 0.0, 0, true,
+                    Some((d_scratch.ptr(), d_scratch.len())),
+                )?;
+                unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                stream.synchronize()?;
+
+                let mut b_swz = vec![0u8; out_bytes];
+                let mut b_noswz = vec![0u8; out_bytes];
+                d_swz.read(0, &mut b_swz)?;
+                d_noswz.read(0, &mut b_noswz)?;
+                assert_eq!(
+                    b_swz, b_noswz,
+                    "W4A4 128x128 swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                );
+                for &byte in &b_swz {
+                    edge_fnv1a ^= byte as u64;
+                    edge_fnv1a = edge_fnv1a.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+
+                // Also verify `qsc_gemm_mxfp8_w8a8_rep_128x128_sm120` (`gm >= 8` at `m = 1100`, `gx = 9 >= 4, gy = 5 >= 4`)
+                // across both `split_k = 1` (tight scratch) and `split_k = 2` (ample scratch) when `cols == 512`.
+                if m == 1100 && cols == 512 {
+                    let mxfp8_x_need = ((m_pad8 * cols + 255) & !255) + ((m_pad8 * (cols / 16) + 255) & !255);
+                    let mxfp8_w_need = (((rows / 16) * (cols / 64) * 1024 + 255) & !255)
+                        + (((rows / 16) * (cols / 64) * 64 + 255) & !255);
+                    let d_mx_sk1 = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need)?;
+                    let d_mx_sk2 = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need + plane * 4)?;
+                    for (mx_sc, mx_tag) in [(&d_mx_sk1, "sk1"), (&d_mx_sk2, "sk2")] {
+                        let d_mx_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        let d_mx_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        d_mx_swz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_mx_swz.ptr(), m, base_mode, 0.0, 0, false,
+                            Some((mx_sc.ptr(), mx_sc.len())),
+                        )?;
+                        unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                        d_mx_noswz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_mx_noswz.ptr(), m, base_mode, 0.0, 0, false,
+                            Some((mx_sc.ptr(), mx_sc.len())),
+                        )?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        stream.synchronize()?;
+                        let mut mx_b0 = vec![0u8; out_bytes];
+                        let mut mx_b1 = vec![0u8; out_bytes];
+                        d_mx_swz.read(0, &mut mx_b0)?;
+                        d_mx_noswz.read(0, &mut mx_b1)?;
+                        assert_eq!(
+                            mx_b0, mx_b1,
+                            "MXFP8 128x128 ({mx_tag}) swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+                    }
+                }
+
+                // Direct explicit `split_k = 1` and `split_k = 2` (for `K >= 128`) swizzled vs unswizzled check.
+                let sk_list: &[u32] = if cols >= 128 { &[1, 2] } else { &[1] };
+                for &sk in sk_list {
+                    let gm = (m as u32).div_ceil(128);
+                    let gn = (rows as u32).div_ceil(128);
+                    let mut outs = [vec![0u8; out_bytes], vec![0u8; out_bytes]];
+                    for (idx, &swz_bit) in [0i32, 0x10000i32].iter().enumerate() {
+                        let d_out = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        d_out.zero()?;
+                        let partials_ptr = d_scratch.ptr() + x_need as u64;
+                        let mut la = cuda::params::QscLinearArgs {
+                            codes: lin.codes.ptr(),
+                            params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                            x: d_scratch.ptr(),
+                            x_q8_ds: d_scratch.ptr() + fp4_bytes as u64,
+                            tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                            out: if sk > 1 { partials_ptr } else { d_out.ptr() },
+                            m: m as i32,
+                            n: rows as i32,
+                            k: cols as i32,
+                            fmt: lin.fmt,
+                            mode: (if sk > 1 { 1 } else { base_mode }) | ((sk as i32) << 8) | swz_bit,
+                            softcap: 0.0,
+                            unpadded_n: 0,
+                            x_is_q8: 0,
+                        };
+                        unsafe {
+                            kernels.launch(
+                                "qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120",
+                                &LaunchConfig::new([gm, gn, sk], [256, 1, 1], &stream),
+                                &mut la,
+                            )?;
+                        }
+                        if sk > 1 {
+                            let total = (m * rows) as i32;
+                            let mut ra = cuda::params::QscSplitKReduceArgs {
+                                partials: partials_ptr,
+                                out: d_out.ptr(),
+                                total_elems: total,
+                                split_k: sk as i32,
+                                mode: base_mode,
+                                unpadded_n: 0,
+                                n: rows as i32,
+                                softcap: 0.0,
+                            };
+                            unsafe {
+                                kernels.launch(
+                                    "qsc_splitk_reduce_f32",
+                                    &LaunchConfig::new([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], &stream),
+                                    &mut ra,
+                                )?;
+                            }
+                        }
+                        stream.synchronize()?;
+                        d_out.read(0, &mut outs[idx])?;
+                    }
+                    assert_eq!(
+                        outs[0], outs[1],
+                        "direct W4A4 128x128 sk={sk} swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                    );
+                    for &byte in &outs[1] {
+                        edge_fnv1a ^= byte as u64;
+                        edge_fnv1a = edge_fnv1a.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+
+                // CPU oracle cosine parity across sampled rows spanning multiple M-tiles & tail rows.
+                let sample_rows = [0usize, 1, 7, 63, 127, m / 2, m - 1];
+                let mut ref_all = Vec::with_capacity(sample_rows.len() * rows);
+                let mut got_all = Vec::with_capacity(sample_rows.len() * rows);
+                for &r in &sample_rows {
+                    let mut y_ref = gemv_ref_f32(
+                        e.canonical,
+                        sc.codes(e),
+                        sc.params(e),
+                        rows as u64,
+                        cols as u64,
+                        &x_f32[r * cols..(r + 1) * cols],
+                    );
+                    for v in &mut y_ref {
+                        *v *= tsc;
+                    }
+                    ref_all.extend_from_slice(&y_ref);
+                    if base_mode == 0 {
+                        let u16s: &[u16] = bytemuck::cast_slice(&b_swz);
+                        for &bits in &u16s[r * rows..(r + 1) * rows] {
+                            got_all.push(bf16::from_bits(bits).to_f32());
+                        }
+                    } else {
+                        let f32s: &[f32] = bytemuck::cast_slice(&b_swz);
+                        got_all.extend_from_slice(&f32s[r * rows..(r + 1) * rows]);
+                    }
+                }
+                let cos = cosine_sim(&got_all, &ref_all);
+                assert!(
+                    cos > 0.995,
+                    "W4A4 128x128 CPU oracle cosine={cos:.6} <= 0.995 at M={m} N={rows} K={cols} base_mode={base_mode}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        edge_fnv1a, 0x9a04_eb72_fb87_cf2a,
+        "W4A4 128x128 3-stage output diverged from baseline d0a6f6d bitwise FNV-1a"
+    );
+
+    // 2. Real Glimmer `qkvg` / `ffn_gu` / `ffn_down` shapes (`M = 128, 300, 4096`, `N = 6656, 8704, 19968`,
+    //    `K = 6656, 19968`), testing both `W4A4` (`128x128`) and `MXFP8` (`128x128`, `gm >= 8` at `M = 4096`),
+    //    both `BF16` & `FP32` epilogues, and `split_k = 1` & `split_k = 2`.
+    for &(label, rows, cols) in &[
+        ("qkvg", 8704usize, 6656usize),
+        ("ffn_gu_half", 19968usize, 6656usize),
+        ("ffn_down", 6656usize, 19968usize),
+    ] {
+        let gp = tmp.path().join(format!("glimmer_{label}_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("glimmer_{label}_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 131 + cols) as u64 + 0x474C_4D52);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let e = sc.tensor("w.weight").unwrap();
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let max_m = 4096usize;
+        let mut x_bf = Vec::with_capacity(max_m * cols);
+        let mut x_f32 = Vec::with_capacity(max_m * cols);
+        for i in 0..max_m * cols {
+            let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+            let b = bf16::from_f32(v);
+            x_bf.push(b.to_bits());
+            x_f32.push(b.to_f32());
+        }
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        // Ample scratch for both W4A4 Split-K and MXFP8 pre-unpacked W + X + Split-K.
+        let m_pad8_max = (max_m + 7) & !7;
+        let mxfp8_x_need = ((m_pad8_max * cols + 255) & !255) + ((m_pad8_max * (cols / 16) + 255) & !255);
+        let mxfp8_w_need = (((rows / 16) * (cols / 64) * 1024 + 255) & !255)
+            + (((rows / 16) * (cols / 64) * 64 + 255) & !255);
+        let d_scratch_ample = DeviceBuffer::alloc(&ctx, mxfp8_x_need + mxfp8_w_need + max_m * rows * 4 * 2)?;
+
+        for &m in &[128usize, 300usize, 4096usize] {
+            let m_pad8 = (m + 7) & !7;
+            let w4a4_fp4 = (m_pad8 * (cols / 2) + 255) & !255;
+            let w4a4_sf = (m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255;
+            let w4a4_x_need = w4a4_fp4 + w4a4_sf;
+            let d_scratch_sk1 = DeviceBuffer::alloc(&ctx, w4a4_x_need)?;
+
+            for &allow_w4a4 in &[true, false] {
+                if !allow_w4a4 && m < 256 && sm != Sm::Sm121a {
+                    continue;
+                }
+                // Exercise both `sk = 1` (tight scratch on W4A4, or large M) and `sk = 2` (ample scratch on small M, plus explicit sk=2 on MXFP8).
+                let scratch_modes: &[(&DeviceBuffer, &str)] = if allow_w4a4 && m == 128 {
+                    &[(&d_scratch_sk1, "sk1_tight"), (&d_scratch_ample, "ample")]
+                } else {
+                    &[(&d_scratch_ample, "ample")]
+                };
+                for &(scratch_buf, sc_tag) in scratch_modes {
+                    for &base_mode in &[0i32, 1i32] {
+                        let out_bytes = if base_mode == 0 { m * rows * 2 } else { m * rows * 4 };
+                        let d_swz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+                        let d_noswz = DeviceBuffer::alloc(&ctx, out_bytes)?;
+
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        d_swz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_swz.ptr(), m, base_mode, 0.0, 0,
+                            allow_w4a4, Some((scratch_buf.ptr(), scratch_buf.len())),
+                        )?;
+
+                        unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                        d_noswz.zero()?;
+                        lin.launch_prequant_w4a4(
+                            &kernels, &stream, d_xbf.ptr(), 0, 0, d_noswz.ptr(), m, base_mode, 0.0, 0,
+                            allow_w4a4, Some((scratch_buf.ptr(), scratch_buf.len())),
+                        )?;
+                        unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                        stream.synchronize()?;
+
+                        let mut b_swz = vec![0u8; out_bytes];
+                        let mut b_noswz = vec![0u8; out_bytes];
+                        d_swz.read(0, &mut b_swz)?;
+                        d_noswz.read(0, &mut b_noswz)?;
+                        assert_eq!(
+                            b_swz, b_noswz,
+                            "{label} allow_w4a4={allow_w4a4} ({sc_tag}) swizzled vs unswizzled mismatch at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+
+                        // Sampled CPU oracle cosine parity (> 0.995).
+                        let sample_rows = [0usize, 1, 127, m / 2, m - 1];
+                        let mut ref_all = Vec::with_capacity(sample_rows.len() * rows);
+                        let mut got_all = Vec::with_capacity(sample_rows.len() * rows);
+                        for &r in &sample_rows {
+                            let mut y_ref = gemv_ref_f32(
+                                e.canonical,
+                                sc.codes(e),
+                                sc.params(e),
+                                rows as u64,
+                                cols as u64,
+                                &x_f32[r * cols..(r + 1) * cols],
+                            );
+                            for v in &mut y_ref {
+                                *v *= tsc;
+                            }
+                            ref_all.extend_from_slice(&y_ref);
+                            if base_mode == 0 {
+                                let u16s: &[u16] = bytemuck::cast_slice(&b_swz);
+                                for &bits in &u16s[r * rows..(r + 1) * rows] {
+                                    got_all.push(bf16::from_bits(bits).to_f32());
+                                }
+                            } else {
+                                let f32s: &[f32] = bytemuck::cast_slice(&b_swz);
+                                got_all.extend_from_slice(&f32s[r * rows..(r + 1) * rows]);
+                            }
+                        }
+                        let cos = cosine_sim(&got_all, &ref_all);
+                        assert!(
+                            cos > 0.995,
+                            "{label} allow_w4a4={allow_w4a4} CPU oracle cosine={cos:.6} <= 0.995 at M={m} N={rows} K={cols} base_mode={base_mode}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Timed pure-GEMM TFLOPS probe (`cudaEvent`) on full Glimmer `ffn_down` `[M=4096, N=6656, K=19968]`
+    //    and fused `ffn_gu` `[M=4096, N=39936, K=6656]` comparing `LUNATIC_NO_L2_SWIZZLE=1` vs swizzled default.
+    let mut ffn_down_tflops = [0.0f64; 2];
+    for &(label, rows, cols) in &[
+        ("ffn_down", 6656usize, 19968usize),
+        ("ffn_gu", 39936usize, 6656usize),
+    ] {
+        let m = 4096usize;
+        let gp = tmp.path().join(format!("bench_{label}_{rows}x{cols}.gguf"));
+        let sp = tmp.path().join(format!("bench_{label}_{rows}x{cols}.qsc"));
+        let raw = fast_nvfp4_blocks((rows * cols) / 64, (rows * 173 + cols) as u64 + 0x5446_4C50);
+        make_gguf(
+            &gp,
+            &[("w.weight", &[cols as u64, rows as u64], ggml_type_id(Canonical::Nvfp4), raw)],
+        );
+        let g = gguf::Gguf::open(&gp)?;
+        sidecar::build(&g, &sp, 4096)?;
+        let sc = sidecar::Sidecar::open(&sp)?;
+        let mut lin = QscLinear::upload_full(&ctx, &sc, "w.weight", Some(tsc), false)?;
+        assert!(lin.enable_nvfp4_rep_sm120(&ctx, &kernels, &stream)?);
+
+        let x_bf: Vec<u16> = (0..m * cols)
+            .map(|i| {
+                let v = (((i.wrapping_mul(1664525).wrapping_add(1013904223)) >> 16) & 0x7FFF) as f32 / 16384.0 - 1.0;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let d_xbf = DeviceBuffer::alloc(&ctx, x_bf.len() * 2)?;
+        d_xbf.write(0, bytemuck::cast_slice(&x_bf))?;
+
+        let m_pad8 = (m + 7) & !7;
+        let w4a4_x_need = ((m_pad8 * (cols / 2) + 255) & !255) + ((m_pad8 * (cols / 16) + m_pad8 * 4 + 255) & !255);
+        let d_scratch = DeviceBuffer::alloc(&ctx, w4a4_x_need + 4096)?;
+        let d_out_swz = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+        let d_out_noswz = DeviceBuffer::alloc(&ctx, m * rows * 4)?;
+
+        // Populate pre-quantized NVFP4 X once, then benchmark pure W4A4 128x128 GEMM (`x_bf16_ptr = u64::MAX`).
+        lin.launch_prequant_w4a4(
+            &kernels, &stream, d_xbf.ptr(), 0, 0, d_out_swz.ptr(), m, 0, 0.0, 0, true,
+            Some((d_scratch.ptr(), d_scratch.len())),
+        )?;
+        stream.synchronize()?;
+
+        let flops = 2.0 * (m as f64) * (rows as f64) * (cols as f64);
+        let iters = 20usize;
+        for &(ep_mode, ep_tag, out_bytes) in &[(0i32, "BF16", m * rows * 2), (1i32, "FP32", m * rows * 4)] {
+            let mut tflops = [0.0f64; 2];
+            let mut ms_per = [0.0f64; 2];
+            for (idx, &(no_swz, d_out)) in [(true, &d_out_noswz), (false, &d_out_swz)].iter().enumerate() {
+                if no_swz {
+                    unsafe { std::env::set_var("LUNATIC_NO_L2_SWIZZLE", "1") };
+                } else {
+                    unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+                }
+                for _ in 0..5 {
+                    lin.launch_prequant_w4a4(
+                        &kernels, &stream, u64::MAX, 0, 0, d_out.ptr(), m, ep_mode, 0.0, 0, true,
+                        Some((d_scratch.ptr(), d_scratch.len())),
+                    )?;
+                }
+                stream.synchronize()?;
+                let ev_start = cuda::runtime::Event::new_timed(&ctx)?;
+                let ev_end = cuda::runtime::Event::new_timed(&ctx)?;
+                ev_start.record(&stream)?;
+                for _ in 0..iters {
+                    lin.launch_prequant_w4a4(
+                        &kernels, &stream, u64::MAX, 0, 0, d_out.ptr(), m, ep_mode, 0.0, 0, true,
+                        Some((d_scratch.ptr(), d_scratch.len())),
+                    )?;
+                }
+                ev_end.record(&stream)?;
+                ev_end.synchronize()?;
+                let avg_ms = (ev_end.elapsed_ms(&ev_start)? as f64) / (iters as f64);
+                ms_per[idx] = avg_ms;
+                tflops[idx] = flops / (avg_ms * 1e-3) / 1e12;
+            }
+            unsafe { std::env::remove_var("LUNATIC_NO_L2_SWIZZLE") };
+
+            let mut b_swz = vec![0u8; out_bytes];
+            let mut b_noswz = vec![0u8; out_bytes];
+            d_out_swz.read(0, &mut b_swz)?;
+            d_out_noswz.read(0, &mut b_noswz)?;
+            assert_eq!(b_swz, b_noswz, "bench {label} ({ep_tag}) [M={m}, N={rows}, K={cols}] bit-exact mismatch");
+            eprintln!(
+                "[W4A4-128x128-BENCH] {label} ({ep_tag}) [M={m}, N={rows}, K={cols}]: LUNATIC_NO_L2_SWIZZLE=1 {:.3} ms ({:.1} TFLOPS) -> swizzled {:.3} ms ({:.1} TFLOPS, {:.2}x)",
+                ms_per[0],
+                tflops[0],
+                ms_per[1],
+                tflops[1],
+                tflops[1] / tflops[0].max(1e-9),
+            );
+            if label == "ffn_down" && ep_mode == 0 {
+                ffn_down_tflops = tflops;
+            }
+        }
+
+        // Also log pure-GEMM `MXFP8` (`qsc_gemm_mxfp8_w8a8_rep_128x128_sm120`) L2 swizzle speedup on `ffn_down`.
+        if label == "ffn_down" {
+            let mx_fp8_bytes = (m_pad8 * cols + 255) & !255;
+            let mx_ue8_bytes = (m_pad8 * (cols / 16) + 255) & !255;
+            let mx_x_need = mx_fp8_bytes + mx_ue8_bytes;
+            let n_tiles16 = rows / 16;
+            let n_b64 = cols / 64;
+            let mx_w_fp8 = (n_tiles16 * n_b64 * 1024 + 255) & !255;
+            let mx_ws_ue8 = (n_tiles16 * n_b64 * 64 + 255) & !255;
+            let d_mx_buf = DeviceBuffer::alloc(&ctx, mx_x_need + mx_w_fp8 + mx_ws_ue8)?;
+            let x_fp8_ptr = d_mx_buf.ptr();
+            let x_ue8_ptr = x_fp8_ptr + mx_fp8_bytes as u64;
+            let w_fp8_ptr = x_fp8_ptr + mx_x_need as u64;
+            let ws_ue8_ptr = w_fp8_ptr + mx_w_fp8 as u64;
+
+            let mut qa = cuda::params::QscQuantXArgs {
+                x_bf16: d_xbf.ptr(),
+                x_q8: x_fp8_ptr,
+                x_ds: x_ue8_ptr,
+                rows: m as i32,
+                cols: cols as i32,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_quant_x_mxfp8_sm120",
+                    &LaunchConfig::new([m_pad8 as u32, 1, 1], [512, 1, 1], &stream),
+                    &mut qa,
+                )?;
+            }
+            let mut ua = cuda::params::QscLinearArgs {
+                codes: lin.codes.ptr(),
+                params: lin.params.as_ref().map_or(0, DeviceBuffer::ptr),
+                x: w_fp8_ptr,
+                x_q8_ds: ws_ue8_ptr,
+                tensor_sc: lin.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+                out: 0,
+                m: m as i32,
+                n: rows as i32,
+                k: cols as i32,
+                fmt: lin.fmt,
+                mode: 0,
+                softcap: 0.0,
+                unpadded_n: 0,
+                x_is_q8: 0,
+            };
+            unsafe {
+                kernels.launch(
+                    "qsc_unpack_w_nvfp4_to_mxfp8_sm120",
+                    &LaunchConfig::new([n_b64 as u32, (n_tiles16 as u32).div_ceil(8), 1], [256, 1, 1], &stream),
+                    &mut ua,
+                )?;
+            }
+            stream.synchronize()?;
+
+            let gm = (m as u32).div_ceil(128);
+            let gn = (rows as u32).div_ceil(128);
+            let mut mx_tf = [0.0f64; 2];
+            let mut mx_ms = [0.0f64; 2];
+            for (idx, &(swz_bit, d_out)) in [(0i32, &d_out_noswz), (0x10000i32, &d_out_swz)].iter().enumerate() {
+                let mut ga = ua;
+                ga.codes = w_fp8_ptr;
+                ga.params = ws_ue8_ptr;
+                ga.x = x_fp8_ptr;
+                ga.x_q8_ds = x_ue8_ptr;
+                ga.out = d_out.ptr();
+                ga.mode = (1 << 8) | swz_bit;
+                for _ in 0..5 {
+                    unsafe {
+                        kernels.launch(
+                            "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",
+                            &LaunchConfig::new([gm, gn, 1], [256, 1, 1], &stream),
+                            &mut ga,
+                        )?;
+                    }
+                }
+                stream.synchronize()?;
+                let ev_start = cuda::runtime::Event::new_timed(&ctx)?;
+                let ev_end = cuda::runtime::Event::new_timed(&ctx)?;
+                ev_start.record(&stream)?;
+                for _ in 0..iters {
+                    unsafe {
+                        kernels.launch(
+                            "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",
+                            &LaunchConfig::new([gm, gn, 1], [256, 1, 1], &stream),
+                            &mut ga,
+                        )?;
+                    }
+                }
+                ev_end.record(&stream)?;
+                ev_end.synchronize()?;
+                let avg_ms = (ev_end.elapsed_ms(&ev_start)? as f64) / (iters as f64);
+                mx_ms[idx] = avg_ms;
+                mx_tf[idx] = flops / (avg_ms * 1e-3) / 1e12;
+            }
+            let mut mx_b0 = vec![0u8; m * rows * 2];
+            let mut mx_b1 = vec![0u8; m * rows * 2];
+            d_out_noswz.read(0, &mut mx_b0)?;
+            d_out_swz.read(0, &mut mx_b1)?;
+            assert_eq!(mx_b0, mx_b1, "MXFP8 bench ffn_down BF16 bit-exact mismatch");
+            eprintln!(
+                "[MXFP8-128x128-BENCH] ffn_down (BF16) [M={m}, N={rows}, K={cols}]: LUNATIC_NO_L2_SWIZZLE=1 {:.3} ms ({:.1} TFLOPS) -> swizzled {:.3} ms ({:.1} TFLOPS, {:.2}x)",
+                mx_ms[0],
+                mx_tf[0],
+                mx_ms[1],
+                mx_tf[1],
+                mx_tf[1] / mx_tf[0].max(1e-9),
+            );
+        }
+    }
+    if sm == Sm::Sm121a {
+        assert!(
+            ffn_down_tflops[1] > ffn_down_tflops[0] * 1.10,
+            "expected GB10 L2 Group-M swizzle speedup > 1.10x on ffn_down [4096, 6656, 19968], got {:.1} vs {:.1} TFLOPS",
+            ffn_down_tflops[1],
+            ffn_down_tflops[0],
+        );
+    }
+
+    Ok(())
+}
+
+

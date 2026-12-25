@@ -478,9 +478,12 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
     }
     if arch == "muse-glimmer" {
         let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(g)?;
-        anyhow::ensure!(slots == 1 && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
-            "Glimmer requires one slot and TP=1 (CUDA Q4_K also supports TP=2 or 4)");
-        let q4k = is_cuda && glimmer_cuda_q4k(g, tp)?;
+        anyhow::ensure!(
+            (slots == 1 || (is_cuda && tp == 1 && (1..=64).contains(&slots)))
+                && (tp == 1 || (is_cuda && matches!(tp, 2 | 4))),
+            "Glimmer requires one slot (or --slots 1..=64 on CUDA TP=1) and TP=1 (CUDA Q4_K also supports TP=2 or 4)"
+        );
+        let q4k = is_cuda && slots == 1 && glimmer_cuda_q4k(g, tp)?;
         let mut weights_bytes = 0u64;
         for t in &g.tensors {
             if t.name == "token_embd.weight" {
@@ -497,11 +500,40 @@ pub fn report_gguf_tp_backend(g: &Gguf, ctx: u32, slots: u32, tp: u32, limit_gib
         let fp16 = cfg.head_dim as f64 * 2.0;
         let q8 = 34.0 * 4.0; // Q8_0 per 128-wide head
         let swa_bytes_per_head = if is_cuda { fp16 } else { q8 };
-        let glob_bytes_per_head = if q4k { fp16 } else { q8 };
         let swa_ring = cfg.n_swa as f64 + if is_cuda && !q4k && limit_gib >= 40.0 { 2048.0 } else { 256.0 };
         let swa_kv = cfg.n_swa_layers() as f64 * swa_ring * 2.0 * local_nkv * swa_bytes_per_head;
+        let fp16_glob_1 = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * fp16;
+        let force_q8 = std::env::var("LUNATIC_GLIMMER_KV_Q8")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let force_f16 = std::env::var("LUNATIC_GLIMMER_KV_F16")
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let roomy_fp16 = is_cuda
+            && limit_gib >= 40.0
+            && limit_gib >= weights_gib + (swa_kv + fp16_glob_1) / GIB + 6.0;
+        let glob_bytes_per_head =
+            if q4k || (is_cuda && !force_q8 && (force_f16 || roomy_fp16)) { fp16 } else { q8 };
         let glob_kv = cfg.n_global_layers() as f64 * ctx as f64 * 2.0 * local_nkv * glob_bytes_per_head;
-        let kv_gib = (swa_kv + glob_kv) * slots as f64 / GIB;
+        let kv_gib = if slots <= 1 {
+            (swa_kv + glob_kv) * slots as f64 / GIB
+        } else {
+            let slot_swa_ring =
+                cfg.n_swa as f64 + if limit_gib >= 60.0 && cfg.n_swa >= 1024 { 512.0 } else { 64.0 };
+            let slot_swa_kv = cfg.n_swa_layers() as f64
+                * slot_swa_ring
+                * 2.0
+                * local_nkv
+                * swa_bytes_per_head
+                * slots as f64;
+            let paged_ctx = (ctx.div_ceil(256) * 256) as f64;
+            let glob_pool = (cfg.n_global_layers() as f64
+                * paged_ctx
+                * 2.0
+                * local_nkv
+                * glob_bytes_per_head
+                * slots as f64)
+                .min(52.0 * GIB);
+            (swa_kv + glob_kv + slot_swa_kv + glob_pool) / GIB
+        };
         let state_gib = 0.25;
         let fixed_gib = DRIVER_GIB;
         let total_gib = weights_gib + kv_gib + state_gib + fixed_gib;
@@ -646,6 +678,87 @@ pub fn glimmer_cuda_q4k(g: &Gguf, tp: u32) -> Result<bool> {
         let _ = g;
         Ok(tp > 1)
     }
+}
+
+/// Header-only per-card GPU memory budget for an HF Muse Glimmer checkpoint directory (`MuseGlimmerForConditionalGeneration`).
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn report_glimmer_hf(
+    dir: &std::path::Path,
+    ctx: u32,
+    slots: u32,
+    tp: u32,
+    kv_q8_override: bool,
+    bf16: bool,
+    no_draft: bool,
+    explicit_draft: Option<&std::path::Path>,
+    limit_gib: f64,
+) -> Result<(cuda::glimmer_hf::GlimmerHfBudget, Budget, Option<(std::path::PathBuf, f64)>)> {
+    anyhow::ensure!(
+        matches!(tp, 1 | 2),
+        "HF Muse Glimmer CUDA supports TP=1 or TP=2 (got TP={tp})"
+    );
+    anyhow::ensure!(
+        slots == 1 || (tp == 1 && (1..=64).contains(&slots)),
+        "HF Muse Glimmer CUDA multi-slot (--slots {slots}) requires TP=1 and 1..=64 slots"
+    );
+    const GIB: f64 = 1_073_741_824.0;
+    let tp_f = f64::from(tp.max(1));
+    let est_fp16 = cuda::glimmer_hf::glimmer_hf_budget(dir, ctx, slots, false, bf16)?;
+    let weights_gib = (est_fp16.weights_bytes as f64) / GIB / tp_f;
+    let fp16_kv_gib = (est_fp16.kv_bytes as f64) / GIB / tp_f;
+    let force_f16 = std::env::var("LUNATIC_GLIMMER_KV_F16")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let auto_fp16_fits = limit_gib >= 30.0 && limit_gib >= weights_gib + fp16_kv_gib + 6.0;
+    let use_q8 = kv_q8_override || est_fp16.kv_q8 || !(force_f16 || auto_fp16_fits);
+    let est = if use_q8 != est_fp16.kv_q8 {
+        cuda::glimmer_hf::glimmer_hf_budget(dir, ctx, slots, use_q8, bf16)?
+    } else {
+        est_fp16
+    };
+    let kv_gib = (est.kv_bytes as f64) / GIB / tp_f;
+    let fixed_gib = (est.fixed_bytes as f64) / GIB;
+
+    let drafter_info = if !no_draft && tp == 1 {
+        cuda::glimmer_hf::discover_glimmer_drafter_any(dir, explicit_draft).map(|dp| {
+            let raw_bytes: u64 = if dp.is_dir() {
+                std::fs::read_dir(&dp)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("safetensors"))
+                    .filter_map(|e| e.metadata().ok().map(|m| m.len()))
+                    .sum()
+            } else {
+                dp.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            let draft_kv_extra = if slots > 1 {
+                ((slots as u64).min(64) * 9 * (5 << 20)).min(8 << 30)
+            } else {
+                0
+            };
+            let df_gib =
+                (raw_bytes.saturating_add(136 << 20).saturating_add(draft_kv_extra) as f64) / GIB;
+            (dp, df_gib)
+        })
+    } else {
+        None
+    };
+    let draft_gib = drafter_info.as_ref().map_or(0.0, |(_, g)| *g);
+    let total_gib = weights_gib + kv_gib + draft_gib + fixed_gib;
+    let budget = Budget {
+        weights_gib: weights_gib + draft_gib,
+        ple_vram_gib: 0.0,
+        kv_gib,
+        state_gib: 0.0,
+        fixed_gib,
+        total_gib,
+        limit_gib,
+        warn: total_gib > limit_gib * MARGIN,
+    };
+    Ok((est, budget, drafter_info))
 }
 
 #[cfg(test)]
@@ -810,4 +923,13 @@ fn nemotron_h_and_decision_budgets_use_architecture_specific_paths() {
     assert_eq!(tp4.weights_gib * 2.0, tp2.weights_gib);
     assert_eq!(tp4.kv_gib, tp2.kv_gib);
     assert!(report_gguf_tp_backend(&g_gl, 8192, 1, 8, 24.0, true).is_err());
+    for t in &mut g_gl.tensors {
+        t.ty = Some(gguf::GgufType::Nvfp4);
+    }
+    let ms64 = report_gguf_tp_backend(&g_gl, 131_072, 64, 1, 120.0, true).unwrap();
+    assert!(
+        ms64.kv_gib > 0.0 && ms64.kv_gib < 60.0,
+        "multi-slot Glimmer GGUF KV pool must cap paged Global KV at 52 GiB (got {} GiB)",
+        ms64.kv_gib
+    );
 }

@@ -2,7 +2,7 @@
 //! and `dp4a` / `IMMA.16816` (`284 TOPS` on RTX 3090) kernel launchers.
 
 use crate::params::{FlintMoeArgs, QscLinearArgs, QscMoeArgs, QscQuantXArgs, QscScreenArgs, QscSplitKReduceArgs};
-use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Stream};
+use crate::runtime::{Context, DeviceBuffer, Kernels, LaunchConfig, Sm, Stream};
 use crate::weights::{upload_bytes, upload_f32s};
 use anyhow::{ensure, Context as _, Result};
 use half::f16;
@@ -217,6 +217,18 @@ pub fn compute_prefill_split_k(gn: u32, gm: u32, max_sk: u32, sm_count: u32, mod
     }
 }
 
+/// For the opt-in `Sm::Sm121a` (`GB10`) `W4A4` `smallm64` path (`LUNATIC_W4A4_SMALLM64=1`), force
+/// `split_k = 1` across the `[sm_count, 3 * sm_count)` CTA band (`48..144`); sub-1-wave and
+/// `>= 3 * sm_count` grids keep `sk_raw`.
+pub fn sm121a_sk_band(sm_count: u32, ctas: u32, max_sk: u32, sk_raw: u32) -> u32 {
+    let _ = max_sk;
+    if sm_count <= ctas && ctas < sm_count.saturating_mul(3) {
+        1
+    } else {
+        sk_raw
+    }
+}
+
 impl QscLinear {
     pub fn from_host_streams(
         ctx: &Context,
@@ -332,6 +344,13 @@ impl QscLinear {
 
     pub fn is_q8p(&self) -> bool {
         self.q8p_hi4.is_some()
+    }
+
+    pub fn device_bytes(&self) -> usize {
+        self.codes.len()
+            + self.params.as_ref().map_or(0, DeviceBuffer::len)
+            + self.tensor_scale.as_ref().map_or(0, DeviceBuffer::len)
+            + self.q8p_hi4.as_ref().map_or(0, DeviceBuffer::len)
     }
 
     /// Repack a `Q8_0` `lm_head` into a `4`-bit `hi4` nibble screen buffer (`rows * cols / 2` bytes extra VRAM)
@@ -1398,6 +1417,25 @@ impl QscLinear {
         )
     }
 
+    /// Returns whether `launch_prequant_w4a4` on a repacked `nvfp4_rep_sm120` matrix requires
+    /// prequantized `Q8_1_16` activations (`x_q8_ptr` / `x_ds_ptr`) at batch size `m`
+    /// (assuming `splitk_scratch >= x_need` is provided when `W4A4` / `MXFP8` are used).
+    /// On `Sm::Sm121a`, `W4A16` / `W4A4` cover `1 <= m <= 64` and `MXFP8` / `128x128` `W4A4` cover `m >= 65`.
+    pub fn nvfp4_rep_needs_q8(sm: Sm, m: usize) -> bool {
+        if !sm.has_nvfp4_hw()
+            || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+        {
+            return true;
+        }
+        if sm == Sm::Sm121a {
+            false
+        } else {
+            (33..256).contains(&m)
+        }
+    }
+
     /// Returns `Some((x_fp4_ptr, x_sf_ptr))` inside `splitk_scratch` when `launch_prequant_w4a4(..., allow_w4a4_sm120 = true)`
     /// will take the `sm_120a` `NVFP4` `W4A4` Tensor-Core path, allowing upstream kernels (SwiGLU / RMSNorm)
     /// to fuse activation quantization directly into `splitk_scratch` and pass `x_bf16_ptr = u64::MAX`.
@@ -1428,6 +1466,162 @@ impl QscLinear {
         } else {
             None
         }
+    }
+
+    /// Launch a repacked `nvfp4_rep_sm120` `W4A4` GEMM whose input was pre-quantized into `splitk_scratch`
+    /// (via `nvfp4_w4a4_prequant_layout`) and write `BF16` (`base_mode == 0`) output directly.
+    pub fn launch_prequant_nvfp4_bf16_out(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        out_bf16_ptr: u64,
+        m: usize,
+        splitk_scratch: Option<(u64, usize)>,
+    ) -> Result<()> {
+        self.launch_prequant_w4a4(
+            kernels,
+            stream,
+            u64::MAX,
+            0,
+            0,
+            out_bf16_ptr,
+            m,
+            0,
+            0.0,
+            0,
+            true,
+            splitk_scratch,
+        )
+    }
+
+    /// Fused two-stage greedy `NVFP4` `W4A16` argmax (`1 <= m <= 32` on `Sm::Sm120a`, `1 <= m <= 64` on `Sm::Sm121a`, when `Split-K == 1`)
+    /// without writing or re-reading `[m, vocab]` F32 `d_logits`. Returns `Ok(false)` when `Split-K > 1` or non-`NVFP4`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_w4a16_greedy_argmax(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        m: usize,
+        part_vals_ptr: u64,
+        part_idxs_ptr: u64,
+        out_ids_ptr: u64,
+    ) -> Result<bool> {
+        self.launch_nvfp4_w4a16_greedy_argmax_unpadded(
+            kernels,
+            stream,
+            x_bf16_ptr,
+            m,
+            part_vals_ptr,
+            part_idxs_ptr,
+            out_ids_ptr,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_w4a16_greedy_argmax_unpadded(
+        &self,
+        kernels: &Kernels,
+        stream: &Stream,
+        x_bf16_ptr: u64,
+        m: usize,
+        part_vals_ptr: u64,
+        part_idxs_ptr: u64,
+        out_ids_ptr: u64,
+        unpadded_n: usize,
+    ) -> Result<bool> {
+        let w4a16_max_m = if kernels.sm == Sm::Sm121a { 64usize } else { 32usize };
+        if m == 0
+            || m > w4a16_max_m
+            || self.rows == 0
+            || self.cols == 0
+            || self.cols % 64 != 0
+            || !self.nvfp4_rep_sm120
+            || !kernels.sm.has_nvfp4_hw()
+            || x_bf16_ptr == 0
+            || part_vals_ptr == 0
+            || part_idxs_ptr == 0
+            || out_ids_ptr == 0
+            || crate::runner::env_flag("LUNATIC_NO_W4A16_SM120")
+            || crate::runner::env_flag("LUNATIC_NO_SM120_NVFP4")
+            || crate::runner::env_flag("LUNATIC_NO_FUSED_NVFP4_ARGMAX")
+        {
+            return Ok(false);
+        }
+        let valid_n = if unpadded_n > 0 { self.rows.min(unpadded_n) } else { self.rows };
+        if valid_n == 0 {
+            return Ok(false);
+        }
+        let gn128 = (valid_n as u32).div_ceil(128);
+        let use_m64 = m > 32;
+        let gm = if use_m64 { (m as u32).div_ceil(64) } else { (m as u32).div_ceil(32) };
+        let tiles = gn128.saturating_mul(gm);
+        let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
+        let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
+        let want_sk = if kernels.sm_count >= 128 {
+            sk_raw.max(2.min(max_sk))
+        } else if sk_raw == 1
+            && tiles > kernels.sm_count
+            && tiles < kernels.sm_count.saturating_mul(4)
+            && !tiles.is_multiple_of(kernels.sm_count)
+            && max_sk >= 2
+        {
+            2
+        } else {
+            sk_raw
+        };
+        if want_sk > 1 {
+            return Ok(false);
+        }
+        let mut la = QscLinearArgs {
+            codes: self.codes.ptr(),
+            params: self.params.as_ref().map_or(0, DeviceBuffer::ptr),
+            x: x_bf16_ptr,
+            x_q8_ds: part_idxs_ptr,
+            tensor_sc: self.tensor_scale.as_ref().map_or(0, DeviceBuffer::ptr),
+            out: part_vals_ptr,
+            m: m as i32,
+            n: self.rows as i32,
+            k: self.cols as i32,
+            fmt: self.fmt,
+            mode: 5 | (1 << 8),
+            softcap: 0.0,
+            unpadded_n: unpadded_n as i32,
+            x_is_q8: 0,
+        };
+        let kname = if use_m64 {
+            "qsc_gemm_nvfp4_w4a16_rep_m64_sm120"
+        } else {
+            "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120"
+        };
+        unsafe {
+            kernels.launch(
+                kname,
+                &pdl_cfg([gn128, gm, 1], [256, 1, 1], stream, false),
+                &mut la,
+            )?;
+        }
+        let mut ha = crate::params::GlimmerHeadArgs {
+            logits: 0,
+            part_vals: part_vals_ptr,
+            part_idxs: part_idxs_ptr,
+            out_ids: out_ids_ptr,
+            m: m as i32,
+            vocab: valid_n as i32,
+            num_parts: gn128 as i32,
+            apply_in_place: 0,
+            logit_scale: 1.0,
+            softcap: 0.0,
+        };
+        unsafe {
+            kernels.launch(
+                "gl_argmax_stage2",
+                &pdl_cfg([m as u32, 1, 1], [256, 1, 1], stream, false),
+                &mut ha,
+            )?;
+        }
+        Ok(true)
     }
 
     /// Like `launch_prequant_ex`, with caller-scoped `allow_w4a4_sm120` enabling Blackwell `OMMA.SF.16864`
@@ -1495,9 +1689,13 @@ impl QscLinear {
                 kernels.launch("qsc_gemv_q6kp_m4", &pdl_cfg(grid, [128, 1, 1], stream, true), &mut la)
             };
         }
-        // Fast warp-coalesced `sm_120a` pre-repacked `NVFP4` (`M = 1..16` zero-barrier + `M > 16` 2-stage `cp.async.cg`)!
+        // Fast warp-coalesced `sm_120a`/`sm_121a` pre-repacked `NVFP4` (`M = 1..=32` zero-barrier `smallm` + `M = 33..=64` single-sweep `m64` on `Sm121a`, opt-in 8-warp SMEM `smallm128`, and `M >= 65`/`256` 2-stage `cp.async.cg` `128x128`)!
         if self.nvfp4_rep_sm120 {
             let use_pdl = false;
+            let is_sm121a = kernels.sm == Sm::Sm121a;
+            let w4a4_small_max_m = if is_sm121a { 64usize } else { 32usize };
+            let w4a16_max_m = if is_sm121a { 64usize } else { 32usize };
+            let mxfp8_min_m = if is_sm121a { 65usize } else { 256usize };
             let already_nvfp4 = x_bf16_ptr == u64::MAX;
             let want_w4a4 = allow_w4a4_sm120
                 && kernels.sm.has_nvfp4_hw()
@@ -1543,15 +1741,94 @@ impl QscLinear {
                         la.x = x_fp4_ptr;
                         la.x_q8_ds = x_sf_ptr;
                         la.x_is_q8 = 0;
-                        if m <= 32 {
+                        if m <= w4a4_small_max_m {
+                            // On 48-SM integrated GB10 (`Sm121a`), zero-K-barrier 2-warp `smallm` (`1..=32`) and
+                            // single-sweep `m64` (`33..=64`) avoid CTA-wide `cp.async` + `__syncthreads()` stalls
+                            // and half-wave quantization (`39936 / 32 = 1248 = 48 * 26` exact waves vs `312 = 6.5` waves),
+                            // beating `smallm128` by `-4.1 ms/rnd` on verify and `+1.02 tok/s` on `M=1`.
+                            // Keep `smallm128` opt-in across all Blackwell targets (`LUNATIC_W4A4_SMALLM128=1`).
+                            let use_smallm128 = crate::runner::env_flag("LUNATIC_W4A4_SMALLM128")
+                                && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM128");
+                            if use_smallm128 {
+                                let gn128 = (self.rows as u32).div_ceil(128);
+                                let gm32 = (m as u32).div_ceil(32);
+                                let tiles = gn128.saturating_mul(gm32);
+                                let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
+                                let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
+                                let want_sk = if kernels.sm_count >= 128 {
+                                    sk_raw.max(2.min(max_sk))
+                                } else if sk_raw == 1
+                                    && tiles > kernels.sm_count
+                                    && tiles < kernels.sm_count.saturating_mul(4)
+                                    && !tiles.is_multiple_of(kernels.sm_count)
+                                    && max_sk >= 2
+                                {
+                                    2
+                                } else {
+                                    sk_raw
+                                };
+                                let plane = m.saturating_mul(self.rows).saturating_mul(4);
+                                let sk = if want_sk > 1 && plane > 0 && rem_bytes >= plane * want_sk as usize {
+                                    want_sk
+                                } else {
+                                    1u32
+                                };
+                                la.out = if sk > 1 { rem_ptr } else { out_ptr };
+                                la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                                unsafe {
+                                    kernels.launch(
+                                        "qsc_gemm_nvfp4_w4a4_rep_smallm128_sm120",
+                                        &pdl_cfg([gn128, gm32, sk], [256, 1, 1], stream, use_pdl),
+                                        &mut la,
+                                    )?;
+                                }
+                                if sk > 1 {
+                                    let total = (m * self.rows) as i32;
+                                    let mut ra = QscSplitKReduceArgs {
+                                        partials: rem_ptr,
+                                        out: out_ptr,
+                                        total_elems: total,
+                                        split_k: sk as i32,
+                                        mode,
+                                        unpadded_n: la.unpadded_n,
+                                        n: self.rows as i32,
+                                        softcap: la.softcap,
+                                    };
+                                    unsafe {
+                                        kernels.launch(
+                                            "qsc_splitk_reduce_f32",
+                                            &pdl_cfg([(total as u32).div_ceil(256), 1, 1], [256, 1, 1], stream, use_pdl),
+                                            &mut ra,
+                                        )?;
+                                    }
+                                }
+                                return Ok(());
+                            }
                             let gn32 = (self.rows as u32).div_ceil(32);
+                            let gn64 = (self.rows as u32).div_ceil(64);
+                            // Keep `smallm64` + its `[sm_count, 3 * sm_count)` `sk=1` band opt-in (`LUNATIC_W4A4_SMALLM64=1`)
+                            // so default `Sm::Sm121a` matches Round-2 `smallm` dispatch byte-for-byte.
+                            let allow_smallm64 = is_sm121a
+                                && crate::runner::env_flag("LUNATIC_W4A4_SMALLM64")
+                                && !crate::runner::env_flag("LUNATIC_NO_W4A4_SMALLM64");
+                            // One `sk` per projection across all `m` so the Split-K reduction tree is identical at M=1 and M=64.
+                            let ctas_for_sk = if allow_smallm64 { gn64 } else { gn32 };
                             let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
-                            let want_sk = if gn32 < kernels.sm_count.saturating_mul(2) {
+                            let sk_raw = if ctas_for_sk < kernels.sm_count.saturating_mul(2) {
                                 4u32.min(max_sk)
-                            } else if gn32 < kernels.sm_count.saturating_mul(4) {
+                            } else if ctas_for_sk < kernels.sm_count.saturating_mul(4)
+                                || (is_sm121a
+                                    && ctas_for_sk < kernels.sm_count.saturating_mul(8)
+                                    && !ctas_for_sk.is_multiple_of(kernels.sm_count))
+                            {
                                 2u32.min(max_sk)
                             } else {
                                 1u32
+                            };
+                            let want_sk = if allow_smallm64 {
+                                sm121a_sk_band(kernels.sm_count, ctas_for_sk, max_sk, sk_raw)
+                            } else {
+                                sk_raw
                             };
                             let plane = m.saturating_mul(self.rows).saturating_mul(4);
                             let sk = if want_sk > 1 && plane > 0 && rem_bytes >= plane * want_sk as usize {
@@ -1561,10 +1838,17 @@ impl QscLinear {
                             };
                             la.out = if sk > 1 { rem_ptr } else { out_ptr };
                             la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                            let (w4a4_kname, grid_x, blk_x) = if m <= 32 && allow_smallm64 {
+                                ("qsc_gemm_nvfp4_w4a4_rep_smallm64_sm120", gn64, 128u32)
+                            } else if m > 32 {
+                                ("qsc_gemm_nvfp4_w4a4_rep_m64_sm120", gn32, 64u32)
+                            } else {
+                                ("qsc_gemm_nvfp4_w4a4_rep_smallm_sm120", gn32, 64u32)
+                            };
                             unsafe {
                                 kernels.launch(
-                                    "qsc_gemm_nvfp4_w4a4_rep_smallm_sm120",
-                                    &pdl_cfg([gn32, 1, sk], [64, 1, 1], stream, use_pdl),
+                                    w4a4_kname,
+                                    &pdl_cfg([grid_x, 1, sk], [blk_x, 1, 1], stream, use_pdl),
                                     &mut la,
                                 )?;
                             }
@@ -1605,8 +1889,13 @@ impl QscLinear {
                             } else {
                                 1u32
                             };
+                            let l2_swizzle = if crate::runner::env_flag("LUNATIC_NO_L2_SWIZZLE") {
+                                0
+                            } else {
+                                0x10000
+                            };
                             la.out = if sk > 1 { rem_ptr } else { out_ptr };
-                            la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                            la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8) | l2_swizzle;
                             unsafe {
                                 kernels.launch(
                                     "qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120",
@@ -1639,24 +1928,27 @@ impl QscLinear {
                     }
                 }
             }
-            // Exact W4A16 (`HMMA.16816.F16` on `M <= 32`) & `QMMA.SF.16832` (`MXFP8` on `M > 32`) on `sm_120a`,
+            // Exact W4A16 (`HMMA.16816.F16` on `M <= w4a16_max_m`) & `QMMA.SF.16832` (`MXFP8` on `M >= mxfp8_min_m`) on `sm_120a`/`sm_121a`,
             // with lossless W4A8 `IMMA.16816` fallback!
-            if m <= 32 && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_W4A16_SM120") {
-                let gn32 = (self.rows as u32).div_ceil(32);
+            if m <= w4a16_max_m && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_W4A16_SM120") {
                 let gn128 = (self.rows as u32).div_ceil(128);
+                let use_m64 = m > 32;
+                let gm = if use_m64 { (m as u32).div_ceil(64) } else { (m as u32).div_ceil(32) };
+                let tiles = gn128.saturating_mul(gm);
                 let max_sk = ((self.cols / 64) / 4).clamp(1, 8) as u32;
-                // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`) on >=128-SM Blackwell parts so narrow
-                // attention projections (`w_o`, `qkv`) keep enough warps in flight; keep old heuristic on smaller SMs.
+                // Wave-aware Split-K across all `has_nvfp4_hw()` Blackwell SMs (`tiles * split_k ≈ 2 * sm_count`).
+                let sk_raw = kernels.sm_count.saturating_mul(2).div_ceil(tiles.max(1)).clamp(1, max_sk);
                 let want_sk = if kernels.sm_count >= 128 {
-                    // Target ~2 CTAs/SM (`gn128 * split_k ≈ 2 * sm_count`, min 2 splits for large `lm_head` grids).
-                    let sk = kernels.sm_count.saturating_mul(2).div_ceil(gn128.max(1)).clamp(1, max_sk);
-                    sk.max(2.min(max_sk))
-                } else if gn32 < kernels.sm_count.saturating_mul(2) {
-                    4u32.min(max_sk)
-                } else if gn32 < kernels.sm_count.saturating_mul(4) {
-                    2u32.min(max_sk)
+                    sk_raw.max(2.min(max_sk))
+                } else if sk_raw == 1
+                    && tiles > kernels.sm_count
+                    && tiles < kernels.sm_count.saturating_mul(4)
+                    && !tiles.is_multiple_of(kernels.sm_count)
+                    && max_sk >= 2
+                {
+                    2
                 } else {
-                    1u32
+                    sk_raw
                 };
                 let plane = m.saturating_mul(self.rows).saturating_mul(4);
                 let (sk, gemm_out) = if want_sk > 1 && plane > 0 {
@@ -1677,10 +1969,15 @@ impl QscLinear {
                 la.x_is_q8 = 0;
                 la.out = gemm_out;
                 la.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                let w4a16_kname = if use_m64 {
+                    "qsc_gemm_nvfp4_w4a16_rep_m64_sm120"
+                } else {
+                    "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120"
+                };
                 unsafe {
                     kernels.launch(
-                        "qsc_gemm_nvfp4_w4a16_rep_smallm_sm120",
-                        &pdl_cfg([gn128, 1, sk], [256, 1, 1], stream, use_pdl),
+                        w4a16_kname,
+                        &pdl_cfg([gn128, gm, sk], [256, 1, 1], stream, use_pdl),
                         &mut la,
                     )?;
                 }
@@ -1706,7 +2003,7 @@ impl QscLinear {
                 }
                 return Ok(());
             }
-            if m >= 256 && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120") {
+            if m >= mxfp8_min_m && kernels.sm.has_nvfp4_hw() && x_bf16_ptr != 0 && !crate::runner::env_flag("LUNATIC_NO_MXFP8_SM120") {
                 let m_pad8 = (m + 7) & !7;
                 let fp8_bytes = (m_pad8 * self.cols + 255) & !255;
                 let ue8_bytes = (m_pad8 * (self.cols / 16) + 255) & !255;
@@ -1767,6 +2064,11 @@ impl QscLinear {
                             } else {
                                 1u32
                             };
+                            let l2_swizzle = if crate::runner::env_flag("LUNATIC_NO_L2_SWIZZLE") {
+                                0
+                            } else {
+                                0x10000
+                            };
                             let mut ga = la;
                             ga.codes = w_fp8_ptr;
                             ga.params = ws_ue8_ptr;
@@ -1774,7 +2076,7 @@ impl QscLinear {
                             ga.x_q8_ds = x_ue8_ptr;
                             ga.x_is_q8 = 0;
                             ga.out = if sk > 1 { rem2_ptr } else { out_ptr };
-                            ga.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8);
+                            ga.mode = (if sk > 1 { 1 } else { mode }) | ((sk as i32) << 8) | l2_swizzle;
                             unsafe {
                                 kernels.launch(
                                     "qsc_gemm_mxfp8_w8a8_rep_128x128_sm120",
@@ -2075,6 +2377,42 @@ impl QscLinear {
                 Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3s_m16_tc"),
                 Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q2k_m16_tc"),
                 Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q3k_m16_tc"),
+                _ => None,
+            };
+            if let Some(kname) = ktc {
+                let gn = (self.rows as u32).div_ceil(64);
+                return unsafe {
+                    kernels.launch(kname, &LaunchConfig::new([gn, 1, 1], [128, 1, 1], stream), &mut la)
+                };
+            }
+        }
+        // 100%-coalesced Swap-AB `IMMA.16832 / 16816.S32.S8` verify GEMM for `17 <= m <= 32` (`BM = 32, BN = 64`)
+        if (17..=32).contains(&m)
+            && kernels.sm.has_imma_s8()
+            && !is_scalar
+            && la.x_is_q8 != 0
+            && self.rows >= 256
+            && std::env::var("LUNATIC_COAL_TC_M16").ok().as_deref() != Some("0")
+        {
+            let ktc = match self.canonical {
+                Canonical::Iq4Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq4xs_m32_tc"),
+                Canonical::Q4K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q4k_m32_tc"),
+                Canonical::Q5K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q5k_m32_tc"),
+                Canonical::Q6K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q6k_m32_tc"),
+                Canonical::Q8 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q8_m32_tc"),
+                Canonical::Iq4Nl if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_iq4nl_m32_tc"),
+                Canonical::Q5_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_0_m32_tc"),
+                Canonical::Q4_0 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q4_0_m32_tc"),
+                Canonical::Q5_1 if (self.cols & 127) == 0 => Some("qsc_gemm_imma32_q5_1_m32_tc"),
+                Canonical::Iq1S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1s_m32_tc"),
+                Canonical::Iq1M if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq1m_m32_tc"),
+                Canonical::Iq2Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2xxs_m32_tc"),
+                Canonical::Iq2Xs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2xs_m32_tc"),
+                Canonical::Iq2S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq2s_m32_tc"),
+                Canonical::Iq3Xxs if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3xxs_m32_tc"),
+                Canonical::Iq3S if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_iq3s_m32_tc"),
+                Canonical::Q2K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q2k_m32_tc"),
+                Canonical::Q3K if (self.cols & 255) == 0 => Some("qsc_gemm_imma32_q3k_m32_tc"),
                 _ => None,
             };
             if let Some(kname) = ktc {
@@ -3031,8 +3369,7 @@ impl QscMoeExperts {
                     && matches!(self.inter, 128 | 256)
                     && (act_kind & 0x100) != 0
                     && std::env::var("LUNATIC_MOE_ILP").ok().as_deref() != Some("0");
-                let use_4l = (self.w2_canonical == Canonical::Q4K
-                    || (self.w2_canonical == Canonical::Q5K && std::env::var("LUNATIC_BLK40_FAST").ok().as_deref() != Some("0")))
+                let use_4l = self.w2_canonical == Canonical::Q4K
                     && self.inter > 0
                     && (self.inter & 255) == 0
                     && (act_kind & 0x100) != 0
@@ -3052,10 +3389,8 @@ impl QscMoeExperts {
                 let g2 = [top_k as u32, (self.hidden as u32).div_ceil(w2_rows_per_cta), 1];
                 let k2_name = if use_q8_64r {
                     "qsc_moe_w2_q8_m1_64r"
-                } else if use_4l && self.w2_canonical == Canonical::Q4K {
+                } else if use_4l {
                     "qsc_moe_w2_q4k_m1_4l"
-                } else if use_4l && self.w2_canonical == Canonical::Q5K {
-                    "qsc_moe_w2_q5k_m1_4l"
                 } else {
                     k2_m1
                 };

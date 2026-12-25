@@ -2540,6 +2540,7 @@ impl_kargs!(
     NcMoeMxfp4DedupArgs,
     GlimmerElemArgs,
     GlimmerAttnArgs,
+    GlimmerPagedAttnArgs,
     GlimmerHeadArgs,
     GlimmerDf2Args
 );
@@ -2588,14 +2589,43 @@ pub struct GlimmerAttnArgs {
     pub n_head: i32,
     pub n_kv: i32,
     pub n_swa: i32,            // 0 = global NoPE, >0 = sliding window (2048)
-    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg
-    pub gate_row_stride: i32,  // floats between token rows in gate_in
+    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg, bit 19=wide_q256, bit 20=bf16_io, bit 21=paged_batched
+    pub gate_row_stride: i32,  // elements between token rows in gate_in (f32, or bf16 when bit 20 is set)
     pub eps: f32,
     pub rope_base: f32,
     pub kq_scale: f32,
     pub _pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<GlimmerAttnArgs>() == 152);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerPagedAttnArgs {
+    pub q_out: DPtr,             // f32* or bf16_t* [M, n_head * 128]
+    pub qkvg_or_q: DPtr,         // const f32* or bf16_t* (fused [M, qkvg_dim] or split q [M, n_head * 128])
+    pub k_in: DPtr,              // const f32* or bf16_t* [M, n_kv * 128] (split only)
+    pub v_in: DPtr,              // const f32* or bf16_t* [M, n_kv * 128] (split only)
+    pub qk_norms: DPtr,          // const f32* [256] ([q_norm[128], k_norm[128]])
+    pub kv_pool: DPtr,           // u32* (`d_swa_slots` when n_swa > 0, `d_glob_pages` when n_swa == 0)
+    pub row_slots: DPtr,         // const i32* [M]
+    pub row_positions: DPtr,     // const i32* [M]
+    pub page_table: DPtr,        // const i32* [n_slots * max_pages_per_slot]
+    pub part_o: DPtr,            // f32* [M * split_k * n_head * 128]
+    pub part_ml: DPtr,           // float2* [M * split_k * n_head]
+    pub m: i32,
+    pub layer_slot: i32,
+    pub n_pool_layers: i32,
+    pub kv_len: i32,             // swa_ring_len when n_swa > 0, 256 when n_swa == 0
+    pub max_pages_per_slot: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub n_swa: i32,              // 0 = paged global NoPE, >0 = per-slot sliding window ring
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 136);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

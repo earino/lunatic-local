@@ -13,8 +13,10 @@ fn main() -> anyhow::Result<()> {
 #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
-    use cuda::glimmer_dflash2::discover_glimmer_dflash2;
-    use cuda::GlimmerCuda;
+    use cuda::glimmer_hf::{
+        discover_glimmer_drafter_any, is_glimmer_hf_dir, open_glimmer_drafter_any, open_or_build_glimmer_hf_cache,
+    };
+    use cuda::{CudaSampleCfg, GlimmerCuda};
     use gguf::Gguf;
     use model::glimmer_vk::{GlimmerConfig, GlimmerCpu};
     use sidecar::Sidecar;
@@ -23,20 +25,52 @@ fn main() -> anyhow::Result<()> {
     use tokenizer::Tokenizer;
 
     let args: Vec<String> = std::env::args().collect();
-    let get = |k: &str| -> Option<String> { args.windows(2).find(|w| w[0] == k).map(|w| w[1].clone()) };
+    let get = |k: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == k)
+            .and_then(|i| args.get(i + 1))
+            .filter(|v| !v.starts_with("--"))
+            .cloned()
+    };
     let has = |k: &str| args.iter().any(|a| a == k);
+
+    if has("--kv-q8") {
+        // Set before spawning any worker threads.
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+    }
 
     let model_path = PathBuf::from(
         get("--model").unwrap_or_else(|| "models/Muse-Glimmer-1.5-30B-NVFP4.gguf".into()),
     );
-    let ctx: usize = get("--ctx").and_then(|s| s.parse().ok()).unwrap_or(32_768);
+    let bf16 = has("--bf16");
+    let kv_bf16 = has("--kv-bf16");
+    let no_draft = has("--no-draft");
+    let do_sampled = has("--sampled");
+    let verify_spec = has("--verify-spec-parity");
+    let do_prefix_test = has("--prefix-test");
+    let has_niah = has("--niah");
+    let pp: usize = get("--pp").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let n_gen: usize = get("--n-gen").and_then(|s| s.parse().ok()).unwrap_or(128);
+    let niah_len: Option<usize> = if has_niah {
+        Some(
+            get("--niah")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| if pp > 0 { pp } else { 32_768 }),
+        )
+    } else {
+        None
+    };
+
+    let mut ctx: usize = get("--ctx").and_then(|s| s.parse().ok()).unwrap_or(32_768);
+    if let Some(nl) = niah_len {
+        ctx = ctx.max(nl + n_gen.max(64) + 512);
+    }
+    if do_prefix_test {
+        ctx = ctx.max(pp.max(4096) + 512);
+    }
     let chunk: usize = get("--chunk")
         .and_then(|s| s.parse().ok())
         .unwrap_or(cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM);
-    let n_gen: usize = get("--n-gen").and_then(|s| s.parse().ok()).unwrap_or(128);
-    let pp: usize = get("--pp").and_then(|s| s.parse().ok()).unwrap_or(0);
-    let kv_bf16 = has("--kv-bf16");
-    let no_draft = has("--no-draft");
     let n_draft: usize = if no_draft {
         0
     } else {
@@ -45,45 +79,75 @@ fn main() -> anyhow::Result<()> {
     let explicit_dflash = get("--dflash").or_else(|| get("--draft")).map(PathBuf::from);
     let prompt = get("--prompt").unwrap_or_else(|| "Write a complete Python LRU cache with type hints and unit tests.".into());
     let ctx_sweep = get("--context-sweep");
+    let decode_at_ctx = get("--decode-at-ctx");
+    if let Some(ref dc_csv) = decode_at_ctx {
+        let max_dc = dc_csv
+            .split(',')
+            .filter_map(|s| s.trim().parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        if max_dc > 0 {
+            ctx = ctx.max(max_dc + n_gen.max(64) + 512);
+        }
+    }
+    let tp = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1);
+
+    let sample_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 64,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let sample_seed = 42u64;
+    let sample_opt = do_sampled.then_some((&sample_cfg, sample_seed));
 
     let t0 = Instant::now();
-    let g = Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?;
-    let tp = get("--tp").map(|v| v.parse::<usize>()).transpose()?.unwrap_or(1);
-    if cuda::glimmer_q4k::prefer_q4k(&g, tp, get("--devices").as_deref())?
-        && (tp > 1 || ctx_sweep.is_none())
-    {
-        anyhow::ensure!(ctx_sweep.is_none(), "--context-sweep requires TP=1");
-        drop(g);
-        return lunatic_local::glimmer_bench_cuda::run();
-    }
-    let cfg = GlimmerConfig::from_gguf(&g)?;
-    let tok = Tokenizer::from_gguf(&g)?;
-    let sc_path = model_path.with_extension("qsc");
-    let sc = match Sidecar::open(&sc_path) {
-        Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
-        _ => {
-            eprintln!("Building sidecar {} ...", sc_path.display());
-            let ts = Instant::now();
-            let h = sidecar::build(&g, &sc_path, 4096)?;
-            eprintln!("Built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
-            Sidecar::open(&sc_path)?
+    let is_hf_dir = model_path.is_dir();
+    let (g, sc, tok) = if is_hf_dir {
+        anyhow::ensure!(
+            is_glimmer_hf_dir(&model_path),
+            "{} is not a Muse Glimmer HF checkpoint directory",
+            model_path.display()
+        );
+        let tok = Tokenizer::from_hf_dir(&model_path)?;
+        let (g, sc) = open_or_build_glimmer_hf_cache(&model_path, bf16)?;
+        (g, sc, tok)
+    } else {
+        let g = Gguf::open(&model_path).with_context(|| format!("open {}", model_path.display()))?;
+        if cuda::glimmer_q4k::prefer_q4k(&g, tp, get("--devices").as_deref())?
+            && (tp > 1
+                || (ctx_sweep.is_none()
+                    && decode_at_ctx.is_none()
+                    && !verify_spec
+                    && !do_prefix_test
+                    && niah_len.is_none()
+                    && !do_sampled))
+        {
+            anyhow::ensure!(ctx_sweep.is_none() && decode_at_ctx.is_none(), "--context-sweep / --decode-at-ctx requires TP=1");
+            drop(g);
+            return lunatic_local::glimmer_bench_cuda::run();
         }
+        let tok = Tokenizer::from_gguf(&g)?;
+        let sc_path = model_path.with_extension("qsc");
+        let sc = match Sidecar::open(&sc_path) {
+            Ok(s) if !s.needs_rebuild(&g) && s.header().align >= 4096 => s,
+            _ => {
+                eprintln!("Building sidecar {} ...", sc_path.display());
+                let ts = Instant::now();
+                let h = sidecar::build(&g, &sc_path, 4096)?;
+                eprintln!("Built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
+                Sidecar::open(&sc_path)?
+            }
+        };
+        (g, sc, tok)
     };
+    let cfg = GlimmerConfig::from_gguf(&g)?;
 
-    let df_loaded = if n_draft > 0 {
-        if let Some(df_path) = discover_glimmer_dflash2(&model_path, explicit_dflash.as_deref()) {
-            let dg = Gguf::open(&df_path)?;
-            let dsc_path = df_path.with_extension("qsc");
-            let dsc = match Sidecar::open(&dsc_path) {
-                Ok(s) if !s.needs_rebuild(&dg) && s.header().align >= 4096 => s,
-                _ => {
-                    eprintln!("Building DFlash-2 sidecar {} ...", dsc_path.display());
-                    sidecar::build(&dg, &dsc_path, 4096)?;
-                    Sidecar::open(&dsc_path)?
-                }
-            };
+    let df_loaded = if n_draft > 0 || verify_spec {
+        if let Some(df_path) = discover_glimmer_drafter_any(&model_path, explicit_dflash.as_deref()) {
+            let pair = open_glimmer_drafter_any(&df_path, bf16)?;
             eprintln!("Discovered DFlash-2 drafter: {}", df_path.display());
-            Some((dg, dsc))
+            Some(pair)
         } else {
             None
         }
@@ -91,6 +155,7 @@ fn main() -> anyhow::Result<()> {
         None
     };
 
+    let init_n_draft = if verify_spec && n_draft == 0 { 15 } else { n_draft };
     let mut eng = GlimmerCuda::open_with_tp(
         &g,
         &sc,
@@ -98,7 +163,7 @@ fn main() -> anyhow::Result<()> {
         chunk,
         kv_bf16,
         df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
-        n_draft,
+        init_n_draft,
         tp,
         get("--devices").as_deref(),
     )?;
@@ -125,24 +190,44 @@ fn main() -> anyhow::Result<()> {
         let dec_top = dec_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
         eprintln!("  prefill vs decode ({} toks): max_abs={max_pf:.5} | pf_top={pf_top} dec_top={dec_top}", test_toks.len());
 
-        let blk16: [u32; 16] = [
+        let blk64: [u32; 64] = [
             200000, 9906, 11, 1268, 527, 499, 30, 198,
             40, 1097, 264, 15228, 315, 279, 1917, 13,
+            358, 1097, 3885, 389, 264, 4221, 828, 315,
+            279, 1887, 323, 1202, 11478, 369, 499, 13,
+            200000, 9906, 11, 1268, 527, 499, 30, 198,
+            40, 1097, 264, 15228, 315, 279, 1917, 13,
+            358, 1097, 3885, 389, 264, 4221, 828, 315,
+            279, 1887, 323, 1202, 11478, 369, 499, 13,
         ];
         eng.reset()?;
-        let v_ids = eng.verify_block_check(&blk16)?;
-        eng.reset()?;
-        let mut d_ids = Vec::with_capacity(16);
-        for (i, &t) in blk16.iter().enumerate() {
+        let mut d_ids = Vec::with_capacity(64);
+        for (i, &t) in blk64.iter().enumerate() {
             d_ids.push(eng.step_m1(t, i)?);
         }
-        let matches = v_ids.iter().zip(&d_ids).filter(|(a, b)| a == b).count();
-        eprintln!("  verify_block16 vs decode: {matches}/16 exact argmax matches");
-        anyhow::ensure!(matches == 16, "verify_block16 mismatch: {v_ids:?} vs {d_ids:?}");
+
+        eng.reset()?;
+        let v16 = eng.verify_block_check_n(&blk64[..16])?;
+        let m16 = v16.iter().zip(&d_ids[..16]).filter(|(a, b)| a == b).count();
+        eprintln!("  verify_block16 vs decode: {m16}/16 exact argmax matches");
+        anyhow::ensure!(m16 == 16, "verify_block16 mismatch: {v16:?} vs {:?}", &d_ids[..16]);
+
+        eng.reset()?;
+        let v32 = eng.verify_block_check_n(&blk64[..32])?;
+        let m32 = v32.iter().zip(&d_ids[..32]).filter(|(a, b)| a == b).count();
+        eprintln!("  verify_block32 vs decode: {m32}/32 exact argmax matches");
+        anyhow::ensure!(m32 == 32, "verify_block32 mismatch: {v32:?} vs {:?}", &d_ids[..32]);
+
+        eng.reset()?;
+        let v64 = eng.verify_block_check_n(&blk64)?;
+        let m64 = v64.iter().zip(&d_ids).filter(|(a, b)| a == b).count();
+        eprintln!("  verify_block64 vs decode: {m64}/64 exact argmax matches");
+        anyhow::ensure!(m64 == 64, "verify_block64 mismatch: {v64:?} vs {d_ids:?}");
         return Ok(());
     }
 
     if has("--parity") {
+        anyhow::ensure!(!is_hf_dir, "--parity CPU GGUF oracle requires a standalone .gguf file (use --gpu-parity on HF dirs)");
         let test_toks = [200000u32, 9906, 11, 1268];
         let mut cpu = GlimmerCpu::new(cfg.clone());
         eng.reset()?;
@@ -153,6 +238,436 @@ fn main() -> anyhow::Result<()> {
             let c_top = c_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             let g_top = g_log.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
             eprintln!("  step {i} (tok={t}): max_abs={max_abs:.5} | cpu_top={c_top} | gpu_top={g_top}");
+        }
+        return Ok(());
+    }
+
+    if verify_spec {
+        anyhow::ensure!(
+            eng.has_draft(),
+            "--verify-spec-parity requires a DFlash-2 drafter (auto-discovered or --dflash <path>)"
+        );
+        let prompts: [(&str, &str); 3] = [
+            (
+                "json",
+                "Return a valid JSON array of 8 planets with keys name, type, mass_earth, and moons.",
+            ),
+            (
+                "code",
+                "Write a complete Python LRU cache class using OrderedDict with type hints and unit tests.",
+            ),
+            (
+                "math",
+                "Derive the closed-form sum of the first n squares 1^2 + 2^2 + ... + n^2 by mathematical induction.",
+            ),
+        ];
+        let spec_nd = eng.n_draft();
+        let prev_suf = std::env::var("LUNATIC_SUFFIX").ok();
+        let modes: Vec<(&str, Option<(&CudaSampleCfg, u64)>)> = if do_sampled {
+            vec![("sampled(T=0.6,k=64,p=0.95,seed=42)", Some((&sample_cfg, sample_seed)))]
+        } else {
+            vec![
+                ("greedy(T=0)", None),
+                ("sampled(T=0.6,k=64,p=0.95,seed=42)", Some((&sample_cfg, sample_seed))),
+            ]
+        };
+        for (mode_label, mode_sample) in modes {
+            println!("=== Speculative Parity [{mode_label}] (n_gen={n_gen}, n_draft={spec_nd}) ===");
+            for (tag, raw_p) in &prompts {
+                let rendered = serve::Engine::render_chat_glimmer_effort(
+                    None,
+                    &[("user".into(), (*raw_p).into())],
+                    Some("none"),
+                );
+                let ids = tok.encode(&rendered)?;
+
+                // 1. Plain `--no-draft` (`M = 1`, `LUNATIC_SUFFIX=0`) baseline
+                eng.set_n_draft(0);
+                unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+                eng.reset()?;
+                let _ = eng.chat_stream_with_prediction(&ids[..ids.len().min(16)], 2, mode_sample, None, &[], &mut |_| true)?;
+                eng.reset()?;
+                let mut plain_ttft = 0.0f64;
+                let mut seen = 0usize;
+                let t_p0 = Instant::now();
+                let (plain_ids, _) = eng.chat_stream_with_prediction(&ids, n_gen, mode_sample, None, &[], &mut |t| {
+                    seen += 1;
+                    if seen == 1 {
+                        plain_ttft = t_p0.elapsed().as_secs_f64();
+                    }
+                    t != 200001 && t != 200008
+                })?;
+                let plain_dec_dt = (t_p0.elapsed().as_secs_f64() - plain_ttft).max(1e-9);
+                let plain_tps = plain_ids.len().saturating_sub(1) as f64 / plain_dec_dt;
+                match &prev_suf {
+                    Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+                    None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+                }
+
+                // 2. Speculative `DFlash-2` run
+                eng.set_n_draft(spec_nd);
+                eng.reset()?;
+                let _ = eng.chat_stream_with_prediction(&ids[..ids.len().min(16)], 2, mode_sample, None, &[], &mut |_| true)?;
+                eng.reset()?;
+                let mut spec_ttft = 0.0f64;
+                let mut seen_s = 0usize;
+                let t_s0 = Instant::now();
+                let (spec_ids, st) = eng.chat_stream_with_prediction(&ids, n_gen, mode_sample, None, &[], &mut |t| {
+                    seen_s += 1;
+                    if seen_s == 1 {
+                        spec_ttft = t_s0.elapsed().as_secs_f64();
+                    }
+                    t != 200001 && t != 200008
+                })?;
+                let spec_dec_dt = (t_s0.elapsed().as_secs_f64() - spec_ttft).max(1e-9);
+                let spec_dec_n = spec_ids.len().saturating_sub(1);
+                let spec_tps = spec_dec_n as f64 / spec_dec_dt;
+
+                let prefix_exact = spec_ids
+                    .iter()
+                    .zip(&plain_ids)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                let pos_matches = spec_ids
+                    .iter()
+                    .zip(&plain_ids)
+                    .filter(|(a, b)| a == b)
+                    .count();
+                let cmp_len = plain_ids.len().max(spec_ids.len());
+                let acc_pct = 100.0 * st.accepted as f64 / st.drafted.max(1) as f64;
+                let tok_per_rnd = (spec_dec_n as f64) / (st.rounds.max(1) as f64);
+                println!(
+                    "  [{tag:<4}] prefix_exact={prefix_exact}/{} (pos_match={pos_matches}/{cmp_len}) | plain={plain_tps:.2} tok/s | dflash2={spec_tps:.2} tok/s ({:.2}x) | acc={}/{} ({acc_pct:.1}%, {tok_per_rnd:.2} tok/rnd)",
+                    plain_ids.len(),
+                    spec_tps / plain_tps.max(1e-9),
+                    st.accepted,
+                    st.drafted,
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    if do_prefix_test {
+        let target_pfx = if pp > 0 { pp } else { 4096 };
+        let header = "<|begin_of_text|><|start|>user<|message|>Read this technical system specification carefully.\n\n";
+        let filler_ids = tok.encode(
+            "In unified memory systems, caching attention key-value and drafter ring states across multi-turn conversations eliminates redundant prompt prefill latency. ",
+        )?;
+        let mut base = tok.encode(header)?;
+        while base.len() < target_pfx {
+            let take = (target_pfx - base.len()).min(filler_ids.len());
+            base.extend_from_slice(&filler_ids[..take]);
+        }
+        let q1 = tok.encode("\n\nSummarize the key benefit in five words.<|eot|><|start|>assistant to=user<|message|>")?;
+        let q2 = tok.encode("<|eot|><|start|>user<|message|>Now name the two cached state types mentioned above.<|eot|><|start|>assistant to=user<|message|>")?;
+
+        let mut p1 = base;
+        p1.extend_from_slice(&q1);
+
+        // Warmup short pass
+        eng.reset()?;
+        let _ = eng.chat_stream_with_prediction(&p1[..32.min(p1.len())], 2, None, None, &[], &mut |_| true)?;
+
+        // Turn 1: populate prefix cache
+        eng.reset()?;
+        let mut t1_ttft = 0.0f64;
+        let mut seen1 = 0usize;
+        let t1_start = Instant::now();
+        let (t1_out, _) = eng.chat_stream_with_prediction(&p1, 4, None, None, &[], &mut |_| {
+            seen1 += 1;
+            if seen1 == 1 {
+                t1_ttft = t1_start.elapsed().as_secs_f64();
+            }
+            true
+        })?;
+
+        let mut p2 = p1.clone();
+        p2.extend_from_slice(&t1_out);
+        p2.extend_from_slice(&q2);
+
+        // Turn 2 (Warm prefix hit)
+        let mut warm_ttft = 0.0f64;
+        let mut seen_w = 0usize;
+        let tw_start = Instant::now();
+        let (warm_out, st_warm) = eng.chat_stream_with_prediction(&p2, 16, None, None, &[], &mut |_| {
+            seen_w += 1;
+            if seen_w == 1 {
+                warm_ttft = tw_start.elapsed().as_secs_f64();
+            }
+            true
+        })?;
+
+        // Turn 2 (Cold prefill after full reset)
+        eng.reset()?;
+        let mut cold_ttft = 0.0f64;
+        let mut seen_c = 0usize;
+        let tc_start = Instant::now();
+        let (cold_out, _) = eng.chat_stream_with_prediction(&p2, 16, None, None, &[], &mut |_| {
+            seen_c += 1;
+            if seen_c == 1 {
+                cold_ttft = tc_start.elapsed().as_secs_f64();
+            }
+            true
+        })?;
+
+        let eq = warm_out.iter().zip(&cold_out).filter(|(a, b)| a == b).count();
+        println!(
+            "prefix-cache test (len {} -> hit {} [{:.1}%]): cold TTFT {:.1} ms | warm TTFT {:.1} ms ({:.1}x faster) | turn1 TTFT {:.1} ms | parity {eq}/16",
+            p2.len(),
+            st_warm.cached_tokens,
+            100.0 * st_warm.cached_tokens as f64 / p2.len().max(1) as f64,
+            cold_ttft * 1e3,
+            warm_ttft * 1e3,
+            cold_ttft / warm_ttft.max(1e-6),
+            t1_ttft * 1e3,
+        );
+        return Ok(());
+    }
+
+    if let Some(target_len) = niah_len {
+        let needle = " [ARCHIVE RECORD 7741: The secret project passphrase is AMBER-QUARTZ-94812.] ";
+        let hay_unit = "Standard engineering log entry: thermal telemetry nominal, memory channels balanced, compute queues drained cleanly without stalls. ";
+        let hay_toks = tok.encode(hay_unit)?;
+        let n_hay_half = (target_len / 2) / hay_toks.len().max(1);
+        let mut user_msg = String::from("Read the long archive log below and answer the question at the end.\n\n");
+        for _ in 0..n_hay_half {
+            user_msg.push_str(hay_unit);
+        }
+        user_msg.push_str(needle);
+        for _ in 0..n_hay_half {
+            user_msg.push_str(hay_unit);
+        }
+        user_msg.push_str(
+            "\n\nWhat is the exact secret project passphrase mentioned in ARCHIVE RECORD 7741? Reply with only the passphrase.",
+        );
+        let rendered = serve::Engine::render_chat_glimmer_effort(None, &[("user".into(), user_msg)], Some("none"));
+        let ids = tok.encode(&rendered)?;
+
+        eng.reset()?;
+        let _ = eng.prefill(&ids[..16.min(ids.len())])?;
+        eng.reset()?;
+
+        let max_ans = n_gen.clamp(24, 64);
+        let mut ttft = 0.0f64;
+        let mut seen = 0usize;
+        let t_start = Instant::now();
+        let (out_ids, _) = eng.chat_stream_with_prediction(&ids, max_ans, None, None, &[], &mut |t| {
+            seen += 1;
+            if seen == 1 {
+                ttft = t_start.elapsed().as_secs_f64();
+            }
+            t != 200001 && t != 200008
+        })?;
+        let dec_dt = (t_start.elapsed().as_secs_f64() - ttft).max(1e-9);
+        let dec_n = out_ids.len().saturating_sub(1);
+        let ans = tok.decode(&out_ids)?;
+        let ok = ans.contains("AMBER-QUARTZ-94812");
+        println!(
+            "NIAH CUDA ({} toks): pass={ok} | prefill {:.2}s ({:.1} tok/s) | decode {:.2} tok/s | VRAM={:.2} GiB | ans={:?}",
+            ids.len(),
+            ttft,
+            ids.len() as f64 / ttft.max(1e-9),
+            if dec_n > 0 { dec_n as f64 / dec_dt } else { 0.0 },
+            eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+            ans.trim(),
+        );
+        anyhow::ensure!(ok, "NIAH failed at {} tokens: {ans:?}", ids.len());
+        return Ok(());
+    }
+
+    if let Some(dc_csv) = decode_at_ctx {
+        const TOPICS: &[&str] = &[
+            "Seismology", "Oceanography", "Metallurgy", "Thermodynamics", "Hydrology",
+            "Acoustics", "Meteorology", "Glaciology", "Astrophysics", "Geodesy",
+            "Photometry", "Tribology", "Mineralogy", "Cryogenics", "Aeronomy",
+            "Limnology", "Petrology", "Magnetometry", "Barometry", "Calorimetry",
+            "Spectrometry", "Radiometry", "Rheology", "Crystallography", "Volcanology",
+            "Dendrochronology", "Paleoclimatology", "Interferometry", "Bathymetry", "Gravimetry",
+            "Heliophysics",
+        ];
+        const SUBSYSTEMS: &[&str] = &[
+            "transducer", "bolometer", "piezometer", "interferometer", "magnetometer",
+            "thermocouple", "pyranometer", "anemometer", "gravimeter", "spectrometer",
+            "clinometer", "hygrometer", "velocimeter", "accelerometer", "refractometer",
+            "fluorometer", "nephelometer", "ceilometer", "lysimeter", "tensometer",
+            "dilatometer", "viscometer", "polarimeter", "ellipsometer", "dosimeter",
+            "fluxgate", "strain_gauge", "tiltmeter", "hydrophone",
+        ];
+        const VERBS: &[&str] = &[
+            "calibrated", "stabilized", "attenuated", "compensated", "modulated",
+            "sampled", "integrated", "filtered", "rectified", "linearized",
+            "damped", "equalized", "isolated", "collimated", "annealed",
+            "quenched", "sintered", "outgassed", "passivated", "degassed",
+            "pressurized", "equilibrated", "homogenized",
+        ];
+        const METRICS: &[&str] = &[
+            "phase_drift", "thermal_gradient", "shear_modulus", "flux_density", "salinity_index",
+            "albedo_ratio", "turbidity_floor", "strain_amplitude", "viscosity_slope", "emissivity_band",
+            "dielectric_loss", "refraction_angle", "harmonic_floor", "pressure_head", "vorticity_norm",
+            "conductance_peak", "dispersion_rate", "attenuation_factor", "coherence_span",
+        ];
+        const UNITS: &[&str] = &[
+            "mrad", "microtesla", "megapascal", "millikelvin", "nanowatt",
+            "hectopascal", "microradian", "millisiemens", "kilojoule", "milligal",
+            "picofarad", "microstrain", "millibar", "nanotesla", "decibel",
+            "micrometer", "millivolt",
+        ];
+
+        let lru_rendered =
+            serve::Engine::render_chat_glimmer_effort(None, &[("user".into(), prompt.clone())], Some("none"));
+        let lru_ids = tok.encode(&lru_rendered)?;
+
+        let head_str = "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nReasoning strength: 8.\n\n# Valid recipients: \"user\".<|eot|><|start|>user<|message|>Background sensor archive (unrelated reference telemetry; ignore when answering the next turn):\n";
+        let ack_str = "\n<|eot|><|start|>assistant to=user<|message|>Acknowledged.<|eot|>";
+        let tail_str = format!(
+            "<|start|>user<|message|>{}<|eot|><|start|>assistant to=user<|message|>",
+            prompt.replace("<|", "< |")
+        );
+        let head_ids = tok.encode(head_str)?;
+        let ack_ids = tok.encode(ack_str)?;
+        let tail_ids = tok.encode(&tail_str)?;
+        let framing_len = head_ids.len() + ack_ids.len() + tail_ids.len();
+
+        for part in dc_csv.split(',') {
+            let n_in: usize = part.trim().parse().context("parse --decode-at-ctx length")?;
+            anyhow::ensure!(n_in >= 16, "--decode-at-ctx expects >= 16 tokens, got {n_in}");
+
+            let prompt_ids: Vec<u32> = if n_in <= framing_len + 16 {
+                let mut v = lru_ids.clone();
+                if v.len() > n_in {
+                    v.truncate(n_in);
+                } else {
+                    let pad = tok.encode(" Telemetry nominal.")?;
+                    while v.len() < n_in {
+                        let take = (n_in - v.len()).min(pad.len());
+                        v.splice(1..1, pad[..take].iter().copied());
+                    }
+                }
+                v
+            } else {
+                let fill_need = n_in - framing_len;
+                let mut filler_ids: Vec<u32> = Vec::with_capacity(fill_need + 256);
+                let mut rec_idx = 0usize;
+                let mut batch_buf = String::with_capacity(8192);
+                while filler_ids.len() < fill_need {
+                    batch_buf.clear();
+                    for _ in 0..64 {
+                        let top = TOPICS[rec_idx % TOPICS.len()].trim();
+                        let sub = SUBSYSTEMS[(rec_idx * 7 + 3) % SUBSYSTEMS.len()];
+                        let vrb = VERBS[(rec_idx * 11 + 5) % VERBS.len()];
+                        let met = METRICS[(rec_idx * 13 + 9) % METRICS.len()];
+                        let uni = UNITS[(rec_idx * 17 + 2) % UNITS.len()];
+                        let station = (rec_idx.wrapping_mul(7919) + 104729) % 999_983;
+                        let whole = (rec_idx.wrapping_mul(6151) + 37) % 9973;
+                        let frac = (rec_idx.wrapping_mul(3571) + 19) % 1000;
+                        use std::fmt::Write as _;
+                        let _ = writeln!(
+                            batch_buf,
+                            "[{top} #{station}] {sub} {vrb} {met} at {whole}.{frac:03} {uni}."
+                        );
+                        rec_idx += 1;
+                    }
+                    filler_ids.extend(tok.encode(&batch_buf)?);
+                }
+                filler_ids.truncate(fill_need);
+                let mut out_p = Vec::with_capacity(n_in);
+                out_p.extend_from_slice(&head_ids);
+                out_p.extend_from_slice(&filler_ids);
+                out_p.extend_from_slice(&ack_ids);
+                out_p.extend_from_slice(&tail_ids);
+                debug_assert_eq!(out_p.len(), n_in);
+                out_p
+            };
+
+            // Warm short pass + verify/short graphs once before cold N-token timing
+            eng.reset()?;
+            let _ = eng.chat_stream_with_prediction(
+                &lru_ids,
+                18.min(n_gen.max(2)),
+                sample_opt,
+                None,
+                &[],
+                &mut |_| true,
+            )?;
+            eng.reset()?;
+
+            let plain_steps = if no_draft { 64usize.max(n_gen) } else { 64usize };
+            let (pf_dt, first_tok, spec_tps, spec_rnds, spec_drafted, spec_accepted, spec_dec_n) =
+                if eng.has_draft() && !no_draft && n_gen > 0 {
+                    let mut ttft = 0.0f64;
+                    let mut seen = 0usize;
+                    let t_all = Instant::now();
+                    let (out, st) = eng.chat_stream_with_prediction(
+                        &prompt_ids,
+                        n_gen,
+                        sample_opt,
+                        None,
+                        &[],
+                        &mut |t| {
+                            seen += 1;
+                            if seen == 1 {
+                                ttft = t_all.elapsed().as_secs_f64();
+                            }
+                            t != 200001 && t != 200008
+                        },
+                    )?;
+                    let dec_dt = (t_all.elapsed().as_secs_f64() - ttft).max(1e-9);
+                    let dec_n = out.len().saturating_sub(1);
+                    (
+                        ttft,
+                        out[0],
+                        dec_n as f64 / dec_dt,
+                        st.rounds,
+                        st.drafted,
+                        st.accepted,
+                        dec_n,
+                    )
+                } else {
+                    let t_pf = Instant::now();
+                    let first = eng.prefill(&prompt_ids)?;
+                    let dt = t_pf.elapsed().as_secs_f64();
+                    eng.save_prefix_ckpt()?;
+                    (dt, first, 0.0, 0, 0, 0, 0)
+                };
+
+            // Measure steady-state plain `M = 1` (`--no-draft`) at exact `pos = n_in`
+            let saved_nd = eng.n_draft();
+            eng.set_n_draft(0);
+            let _ = eng.prime_prefix(&prompt_ids)?;
+            let w0 = eng.step_m1(first_tok, n_in)?;
+            let _ = eng.step_m1(w0, n_in + 1)?;
+            let _ = eng.prime_prefix(&prompt_ids)?;
+            let mut cur_tok = eng.step_m1(first_tok, n_in)?;
+            let t_p = Instant::now();
+            for step in 1..=plain_steps {
+                cur_tok = eng.step_m1(cur_tok, n_in + step)?;
+            }
+            let plain_dt = t_p.elapsed().as_secs_f64();
+            let plain_tps = plain_steps as f64 / plain_dt.max(1e-9);
+            eng.set_n_draft(saved_nd);
+
+            let tok_per_rnd = if spec_rnds > 0 {
+                spec_dec_n as f64 / spec_rnds as f64
+            } else {
+                1.0
+            };
+            let acc_pct = if spec_drafted > 0 {
+                100.0 * spec_accepted as f64 / spec_drafted as f64
+            } else {
+                0.0
+            };
+            println!(
+                "DECODE@CTX {:>7}: prefill={:>8.1} tok/s ({:>7.1} ms) | plain_m1={:>6.2} tok/s ({:.2} ms/tok, {plain_steps} steps) | dflash2={:>6.2} tok/s ({:.2}x, {tok_per_rnd:.2} tok/rnd, acc={spec_accepted}/{spec_drafted} [{acc_pct:.1}%], rounds={spec_rnds}) | vram={:.2} GiB",
+                prompt_ids.len(),
+                prompt_ids.len() as f64 / pf_dt.max(1e-9),
+                pf_dt * 1000.0,
+                plain_tps,
+                plain_dt * 1000.0 / plain_steps as f64,
+                spec_tps,
+                if plain_tps > 0.0 { spec_tps / plain_tps } else { 0.0 },
+                eng.vram_used_bytes() as f64 / (1u64 << 30) as f64,
+            );
         }
         return Ok(());
     }
@@ -193,7 +708,7 @@ fn main() -> anyhow::Result<()> {
                 let mut ttft = 0.0f64;
                 let t_all = Instant::now();
                 let mut seen = 0usize;
-                let (out, st) = eng.chat_stream_with_prediction(&prompt_ids, n_gen, None, None, &[], &mut |_| {
+                let (out, st) = eng.chat_stream_with_prediction(&prompt_ids, n_gen, sample_opt, None, &[], &mut |_| {
                     seen += 1;
                     if seen == 1 {
                         ttft = t_all.elapsed().as_secs_f64();
@@ -238,13 +753,13 @@ fn main() -> anyhow::Result<()> {
         let ids = tok.encode(&rendered)?;
         // Warm CUDA Graphs once
         eng.reset()?;
-        let _ = eng.chat_stream_with_prediction(&ids, 18.min(n_gen), None, None, &[], &mut |_| true)?;
+        let _ = eng.chat_stream_with_prediction(&ids, 18.min(n_gen), sample_opt, None, &[], &mut |_| true)?;
         eng.reset()?;
 
         let mut ttft = 0.0f64;
         let mut seen = 0usize;
         let t_all = Instant::now();
-        let (out_ids, st) = eng.chat_stream_with_prediction(&ids, n_gen, None, None, &[], &mut |t| {
+        let (out_ids, st) = eng.chat_stream_with_prediction(&ids, n_gen, sample_opt, None, &[], &mut |t| {
             seen += 1;
             if seen == 1 {
                 ttft = t_all.elapsed().as_secs_f64();
@@ -255,7 +770,8 @@ fn main() -> anyhow::Result<()> {
         let dec_dt = (total_dt - ttft).max(1e-9);
         let dec_n = out_ids.len().saturating_sub(1);
         eprintln!(
-            "\n[CUDA Glimmer] Prefill {} toks TTFT={:.1} ms ({:.1} tok/s) | Gen {} toks in {:.2} s = {:.2} tok/s (e2e {:.2} tok/s) | rounds={} drafted={} accepted={} ({:.2} tok/rnd)",
+            "\n[CUDA Glimmer{}] Prefill {} toks TTFT={:.1} ms ({:.1} tok/s) | Gen {} toks in {:.2} s = {:.2} tok/s (e2e {:.2} tok/s) | rounds={} drafted={} accepted={} ({:.2} tok/rnd)",
+            if do_sampled { " T=0.6" } else { "" },
             ids.len(),
             ttft * 1000.0,
             ids.len() as f64 / ttft.max(1e-9),

@@ -23,6 +23,8 @@ pub mod glimmer;
 #[cfg(feature = "cuda")]
 pub mod glimmer_dflash2;
 #[cfg(feature = "cuda")]
+pub mod glimmer_hf;
+#[cfg(feature = "cuda")]
 pub mod glimmer_q4k;
 #[cfg(feature = "cuda")]
 pub mod hunyuan;
@@ -120,6 +122,6 @@ pub use qwen3_tts::Qwen3TtsCuda;
 #[cfg(feature = "cuda")]
 pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
-pub use vision::VisionEncoderCuda;
+pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

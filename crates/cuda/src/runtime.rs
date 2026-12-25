@@ -829,7 +829,8 @@ impl MemBuffer {
     /// or `INK_DEVICE_EMBED=1`), otherwise attempts `CU_MEMHOSTALLOC_DEVICEMAP` pinned host RAM first,
     /// falling back cleanly to `DeviceBuffer` if `RLIMIT_MEMLOCK` is restricted.
     pub fn upload_host_mapped_or_device(ctx: &Context, bytes: &[u8]) -> Result<Self> {
-        let (free_vram, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let (raw_free, total_vram) = ctx.mem_info().unwrap_or((0, 0));
+        let free_vram = ctx.memory_for_slots().unwrap_or(raw_free);
         let prefer_device = should_prefer_device_embed(
             total_vram,
             free_vram,
@@ -963,8 +964,11 @@ impl Module {
             || name.starts_with("nd_seg_fa_hmma_")
             || name == "fl_attn_prefill_tc"
             || name == "gl_attn_prefill_tc"
+            || name == "gl_attn_prefill_tc_q256"
             || name == "gl_attn_prefill_q8_tc"
+            || name == "gl_attn_gqa16_tc_part"
             || name == "gl_attn_gqa16_tc_part_m16"
+            || name == "gl_attn_paged_batched_gqa16_tc_part"
             || name == "ink2_w8a16_hmma_bf16_128x128"
             || name.starts_with("ink2_rows_gemm_nt")
             || name == "ink2_gqa_verify_tc_splitk"

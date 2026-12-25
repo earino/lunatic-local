@@ -3675,7 +3675,11 @@ __device__ __forceinline__ void ink2_rows_gemm_nt128_body(const Ink2RowsGemmArgs
         __syncwarp();
 
         const uint4* slot = buf + (i % 3) * 128;
+#if LF_ARCH == 1210
+#pragma unroll 1
+#else
 #pragma unroll
+#endif
         for (int j = 0; j < 2; ++j) {
             const int c = 4 * j + t;
             if (j == 1) {
@@ -4417,7 +4421,13 @@ LF_KERNEL(ink2_fp8_tc_gemm_64x64, Ink2Fp8TcGemmArgs) {
 // - Unpacks `E4M3` (+ per-32 `UE8M0` scale for MXFP8) -> `bf16_t` ONCE into `s_w[128][72]` in parallel with `cp.async.cg`.
 // - Runs pure `64 x HMMA.16816.F32.BF16` per warp (`154.8 TFLOPS` on RTX A6000) with zero inner-loop FP32 scale ops!
 // `grid = [ceil(M / 128), ceil(N / 128), 1], block = [256, 1, 1]`, `36 KiB` smem -> `2 CTAs/SM` under 100 KiB carveout.
-extern "C" __global__ __launch_bounds__(256, 2) void ink2_w8a16_hmma_bf16_128x128(
+extern "C" __global__
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__launch_bounds__(256, 1)
+#else
+__launch_bounds__(256, 2)
+#endif
+void ink2_w8a16_hmma_bf16_128x128(
     const __grid_constant__ Ink2Fp8TcGemmArgs a
 ) {
     __shared__ __align__(128) bf16_t s_w[128][72];

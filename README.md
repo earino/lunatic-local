@@ -52,6 +52,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
+| [Run Muse Glimmer 1.5 30B (`NVFP4` & GGUF + `DFlash-2` + CUDA Vision)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | `100–137` tokens/s `C=1` & `1,436–1,450` E2E (`1,591–1,615` decode) tokens/s across 64 paged `DFlash-2` slots (`817–877` E2E / `923–934` decode prose; `90–149` multimodal `DFlash-2` tree, `4.61k / 3.97k / 3.46k / 2.76k / 1.95k` prefill @ `2K / 32K / 64K / 128K / 256K`, `580` `BurstEdit`, `100–105` at `1M` `FP16` ctx) |
 | [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
 | [Run looped Dory 2.0 4B (`1–4` loops)](recipes/dory2-4b/dory2-4b-apple-silicon.md) | Apple M4 · 16 GB | 360 tokens/s prefill (`bf16` 2-loop); `13.7` plain / `50.5` `BurstEdit` `bf16`, `22.8` `q8_0`, `29.1` `q4_1` decode |
@@ -79,7 +80,7 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | :--- | :--- |
 | **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
 | **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
-| **Vision** | [Vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
+| **Vision** | [Muse Glimmer 1.5 30B on CUDA](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md#33-native-cuda-multimodal-vision-museglimmer-50-layer-tensor-core-vit--dflash-2-32-node-tree-tp--1) (direct HF safetensors or `mmproj*.gguf`, lazy `0 MiB` idle), plus [vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
 | **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) |
@@ -373,7 +374,7 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 ## Guides and reference
 
-- [Model and hardware recipes](recipes/) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
+- [Model and hardware recipes](recipes/) · [Muse Glimmer 1.5 on DGX Spark](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
 - [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) · [Whisper on CPU](recipes/whisper-v3/whisper-v3-cpu.md)
 - [CLI and HTTP API reference](AGENTS.md) · [Benchmarks and tuning](docs/BENCHMARKS.md)
 
