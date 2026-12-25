@@ -396,29 +396,38 @@ impl Builder<'_> {
             | DraftSilu | DraftPick | Restore => include_str!("eagle.metal"),
             _ => SRC,
         };
+        let compile_mpp = |src: String, label: &str, wg: u32| -> Result<Pipe> {
+            match self.gpu.native_pipe(&src, &b, 16, wg) {
+                Ok(pipe) => Ok(pipe),
+                Err(err) => {
+                    eprintln!("[neutrino] MPP {label} compile failed ({err}); falling back to simdgroup");
+                    self.gpu
+                        .native_pipe(&format!("#define NEUTRINO_NO_MPP 1\n{src}"), &b, 16, wg)
+                }
+            }
+        };
         let (pipe, prefill, single) = if op == Projection {
             let nf_threads = if push[0] == 24 { 256 } else { 192 };
             let decode_pipe = self
                 .gpu
                 .native_pipe(&format!("#define OP_Nf4 1\n{shader}"), &b, 16, nf_threads)
                 .with_context(|| "Neutrino kernel Nf4(proj)")?;
-            let pf_pipe = self.gpu.native_pipe(
-                &format!("#define OP_Projection 1\n#define PROMPT_PROJECTION 1\n{shader}"),
-                &b,
-                16,
+            let pf_pipe = compile_mpp(
+                format!("#define OP_Projection 1\n#define PROMPT_PROJECTION 1\n{shader}"),
+                "Projection",
                 threads,
             )?;
             (decode_pipe, Some(pf_pipe), None)
         } else {
-            let pipe = self
-                .gpu
-                .native_pipe(
-                    &format!("#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"),
-                    &b,
-                    16,
-                    threads,
-                )
-                .with_context(|| format!("Neutrino kernel {op:?}"))?;
+            let src = format!(
+                "#define OP_{op:?} 1\n#define PROMPT_BATCH {BATCH}\n#define CONV_ROWS {CONV_ROWS}u\n{shader}"
+            );
+            let pipe = if op == Expert {
+                compile_mpp(src, "Expert", threads)
+            } else {
+                self.gpu.native_pipe(&src, &b, 16, threads)
+            }
+            .with_context(|| format!("Neutrino kernel {op:?}"))?;
             let prefill = if op == Attention {
                 Some(self.gpu.native_pipe(
                     &format!("#define OP_AttentionPrefill 1\n{shader}"),
@@ -1640,10 +1649,12 @@ mod tests {
         let book = upload(bytemuck::cast_slice(&lut))?;
         let links = gpu.alloc(64)?;
         let mut actual = vec![0f32; 32 * D];
-        // Exercise the portable SIMD fallback even on Metal 4 hardware.
+        // Exercise the portable SIMD fallback and Apple10 NAX macro paths on Metal 4 hardware.
         for mode in [
             "",
-            "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 8\n",
+            "#define NEUTRINO_NO_MPP 1\n",
+            "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 10\n#undef LUNATIC_HAS_NAX\n#define LUNATIC_HAS_NAX 0\n",
+            "#undef LUNATIC_APPLE_FAMILY\n#define LUNATIC_APPLE_FAMILY 10\n#undef LUNATIC_HAS_NAX\n#define LUNATIC_HAS_NAX 1\n",
         ] {
             let pipe = gpu.native_pipe(
                 &format!("{mode}#define OP_Expert 1\n{SRC}"),

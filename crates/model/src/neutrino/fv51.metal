@@ -1,4 +1,5 @@
-#if (defined(OP_Expert) || defined(OP_Projection)) && __METAL_VERSION__ >= 400 && LUNATIC_APPLE_FAMILY >= 9
+#if !defined(NEUTRINO_NO_MPP) && (defined(OP_Expert) || defined(OP_Projection)) && __METAL_VERSION__ >= 400 && \
+    defined(__HAVE_TENSOR__) && (LUNATIC_APPLE_FAMILY == 9 || (LUNATIC_APPLE_FAMILY >= 10 && defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX))
 #define USE_MPP 1
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -242,7 +243,8 @@ inline void project(Tile tile, device half *input, uint pitch, uint width, uint 
     auto aproto = a.template slice<depth, int(TROWS)>(0, 0);
     auto acc = op.template get_destination_cooperative_tensor<decltype(aproto), decltype(b0), float>();
     for (uint16_t j = 0; j < acc.get_capacity(); j++)
-        acc[j] = 0.f;
+        if (acc.is_valid_element(j))
+            acc[j] = 0.f;
 #else
     simdgroup_float8x8 acc[TROWS / 8][cols / 8];
     for (uint u = 0; u < TROWS / 8; u++)
@@ -361,8 +363,10 @@ kernel void main0(IN(ushort4, w, 0), IN(half, sc, 1), IN(uint, ids, 2), ARG(half
         project<8>(tile, input, width, width, t % 32, scratch);
     else if (slots[16] == missing)
         project<16>(tile, input, width, width, t % 32, scratch);
+#if !(defined(USE_MPP) && defined(LUNATIC_HAS_NAX) && LUNATIC_HAS_NAX)
     else if (slots[24] == missing)
         project<24>(tile, input, width, width, t % 32, scratch);
+#endif
     else
         project<32>(tile, input, width, width, t % 32, scratch);
 }
