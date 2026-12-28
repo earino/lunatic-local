@@ -42,7 +42,7 @@ curl -fsS http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/js
 
 `POST /v1/audio/speech` takes the usual `input`, `voice`, `response_format` (`wav` or `pcm`), `stream`,
 `max_tokens`, `seed`, `chunk_frames` plus `tone`, `steps`, `best_of`, `schedule`. Streamed PCM is one
-unmastered take in whole-patch chunks (default 8 frames = 320 ms, `X-Sample-Rate: 48000`); buffered WAV
+unmastered take in whole-patch chunks (default 4 frames = 160 ms, `X-Sample-Rate: 48000`); buffered WAV
 runs `best_of` candidates, scores them and masters the winner. Unknown voice, tone or schedule names
 return HTTP 400 listing the valid names; `ref_audio`, `temperature`, `top_k`, `top_p` and
 `repetition_penalty` are refused on this model. `GET /v1/models` reports `sample_rate: 48000`.
@@ -56,7 +56,18 @@ return HTTP 400 listing the valid names; `ref_audio`, `temperature`, `top_k`, `t
 | `speak … --best-of 1 --steps 16` ("Hey, um... I'm Caramel. This is actually my voice.") | 3.52 s | 2.69 s | **RTF 0.77 (1.31× RT)** (MLX `caramel.py`: 4.81 s) |
 | `speak … --best-of 4 --steps 16` ("Wait, hold on... you actually got the apartment?") | 2.24 s | 4.50 s | four takes batched on Metal + Metal vocoder (RTF 2.01) |
 | Metal vocoder alone (`take0_patches.npy`) | 2.72 s | 55.6 ms | **49× RT**, 125.2 dB SNR vs MLX, bit-exact streaming |
-| `/v1/audio/speech` streamed PCM, `steps 4`, "Streaming test." | 1.12 s | — | first chunk after the take finishes (vocoder is chunked, generation is not) |
+| `/v1/audio/speech` streamed PCM, `steps 4`, "Streaming test." | 1.12 s | — | pre-streaming baseline (vocoder chunked after take finished) |
+
+### Incremental Streaming (Apple M4 Max, 128 GiB, `steps=7`, `best_of=1`)
+
+`"Hey, um... I'm Caramel. This is actually my voice."` (`27` patches, `4.32 s` audio @ 48 kHz, `seed=697`, unmastered streamed PCM, median of 3 HTTP runs):
+
+| path | `chunk_frames` | TTFA | total | RTF | notes |
+|---|---:|---:|---:|---:|---|
+| Engine `CaramelGpu::stream` | 4 (160 ms) | **44.5 ms** | 851.7 ms | 0.197 | `prep=13.1 ms`, `flow=582.3 ms`, `lm=187.7 ms`, `voc=68.1 ms`, `max\|diff\|=0.00e0` |
+| Engine `CaramelGpu::stream` | 8 (320 ms) | **73.2 ms** | 826.0 ms | 0.191 | `prep=13.2 ms`, `flow=584.5 ms`, `lm=189.1 ms`, `voc=38.7 ms`, `max\|diff\|=0.00e0` |
+| HTTP `/v1/audio/speech` (`stream: true`) | 4 (160 ms) | **44.5 ms** | 848.9 ms | 0.196 | **5.09× RT**, default whole-patch chunk size, flushed immediately |
+| HTTP `/v1/audio/speech` (`stream: true`) | 8 (320 ms) | **74.1 ms** | 828.9 ms | 0.192 | **5.21× RT**, chunks flushed immediately as generated |
 
 Parity against the MLX reference (injected noise, fixtures under `crates/model/tests/fixtures/caramel2/`):
 prefill `lm_h`/`res_h` 6.7e-3 / 5.5e-3 rel-RMS; one flow velocity 5.7e-3; stop logits exact;

@@ -215,3 +215,138 @@ fn gpu_vocoder_matches_reference_and_streams_identically() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn gpu_stream_matches_generate_unmastered_and_emits_incrementally() -> Result<()> {
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let mut engine = CaramelGpu::load(gpu, &dir())?;
+    let text = ids(&engine, "Hey, um... I'm Caramel. This is actually my voice.");
+    let base_req = CaramelRequest {
+        text_ids: text,
+        voice: 0,
+        seed: 697,
+        steps: 7,
+        best_of: 1,
+        schedule: "cosine125_180".to_string(),
+        max_patches: 0,
+        chunk_frames: 8,
+        deadline: None,
+        cancel: None,
+    };
+    let buffered = engine.generate_unmastered(&base_req)?;
+    assert_eq!(buffered.stop, cpu::CaramelStop::Eos);
+    assert!(buffered.patches >= 8, "expected multi-second sentence, got {} patches", buffered.patches);
+
+    for chunk_frames in [4usize, 8usize] {
+        let sreq = CaramelRequest { chunk_frames, ..base_req.clone() };
+        let mut pcm = Vec::new();
+        let mut chunks = 0usize;
+        let t0 = std::time::Instant::now();
+        let res = engine.stream(&sreq, |wav| {
+            chunks += 1;
+            pcm.extend_from_slice(wav);
+            Ok(true)
+        })?;
+        let total_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(res.stop, cpu::CaramelStop::Eos);
+        assert_eq!(res.patches, buffered.patches);
+        assert_eq!(pcm.len(), buffered.pcm.len());
+        let max_d = pcm.iter().zip(&buffered.pcm).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "stream chunk_frames={chunk_frames}: patches={} chunks={chunks} prep={:.1}ms flow={:.1}ms lm={:.1}ms voc={:.1}ms ttfa={:.1}ms total={:.1}ms max|diff|={max_d:.2e}",
+            res.patches, res.timing.prep_ms, res.timing.flow_ms, res.timing.lm_ms, res.timing.vocoder_ms, res.timing.ttfa_ms, total_ms
+        );
+        assert!(max_d < 1e-4, "chunk_frames={chunk_frames} max |diff| {max_d}");
+        assert!(chunks > 1, "expected multiple chunks, got {chunks}");
+        assert!(
+            res.timing.ttfa_ms > 0.0 && res.timing.ttfa_ms < total_ms * 0.5,
+            "expected incremental TTFA < 50% of total ({:.1} vs {:.1} ms)",
+            res.timing.ttfa_ms,
+            total_ms
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs CARAMEL_DIR"]
+fn gpu_stream_consumer_close_and_cancel_stop_early() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let Some(gpu) = gpu_or_skip() else { return Ok(()) };
+    let mut engine = CaramelGpu::load(gpu, &dir())?;
+    let text = ids(&engine, "Hey, um... I'm Caramel. This is actually my voice.");
+    let base_req = CaramelRequest {
+        text_ids: text,
+        voice: 0,
+        seed: 697,
+        steps: 7,
+        best_of: 1,
+        schedule: "cosine125_180".to_string(),
+        max_patches: 20,
+        chunk_frames: 4,
+        deadline: None,
+        cancel: None,
+    };
+
+    // 1. Consumer early close stops immediately after the first chunk.
+    for (chunk_frames, want_patches) in [(4usize, 1usize), (8usize, 2usize)] {
+        let mut seen = 0usize;
+        let res = engine.stream(&CaramelRequest { chunk_frames, ..base_req.clone() }, |_| {
+            seen += 1;
+            Ok(false)
+        })?;
+        assert_eq!(seen, 1);
+        assert_eq!(res.stop, cpu::CaramelStop::ConsumerClosed);
+        assert_eq!(res.patches, want_patches);
+        assert!(res.timing.ttfa_ms > 0.0);
+    }
+
+    // 2. Mid-stream cancel inside on_chunk stops on the next iteration without emitting more chunks.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = Arc::clone(&cancel);
+    let mut seen = 0usize;
+    let res = engine.stream(
+        &CaramelRequest { chunk_frames: 8, cancel: Some(cancel), ..base_req.clone() },
+        |_| {
+            seen += 1;
+            cancel_cb.store(true, Ordering::Relaxed);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(seen, 1);
+    assert_eq!(res.stop, cpu::CaramelStop::Cancelled);
+    assert_eq!(res.patches, 2);
+
+    // 3. Pre-start cancel stops before emitting any chunk or running prefill.
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let mut seen = 0usize;
+    let res = engine.stream(&CaramelRequest { cancel: Some(pre_cancel), ..base_req.clone() }, |_| {
+        seen += 1;
+        Ok(true)
+    })?;
+    assert_eq!(seen, 0);
+    assert_eq!(res.stop, cpu::CaramelStop::Cancelled);
+    assert_eq!(res.patches, 0);
+    assert_eq!(res.timing.ttfa_ms, 0.0);
+
+    // 4. Expired deadline stops before emitting any chunk.
+    let mut seen = 0usize;
+    let res = engine.stream(&CaramelRequest { deadline: Some(Duration::ZERO), ..base_req.clone() }, |_| {
+        seen += 1;
+        Ok(true)
+    })?;
+    assert_eq!(seen, 0);
+    assert_eq!(res.stop, cpu::CaramelStop::Deadline);
+    assert_eq!(res.patches, 0);
+    assert_eq!(res.timing.ttfa_ms, 0.0);
+
+    // 5. Invalid steps with Duration::MAX returns Err instead of panicking on deadline arithmetic.
+    assert!(engine
+        .stream(&CaramelRequest { steps: 1, deadline: Some(Duration::MAX), ..base_req }, |_| Ok(true))
+        .is_err());
+    Ok(())
+}
+

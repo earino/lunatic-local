@@ -796,10 +796,9 @@ impl CaramelGpu {
         Ok(())
     }
 
-    /// Generate `b` takes; returns each take's patches `[T][256]` and whether it stopped.
-    fn run_takes(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Vec<(Vec<f32>, bool)>, CaramelTiming)> {
+    /// Validate, upload request buffers, prefill, and record kernels.
+    fn prepare_takes(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<Plan> {
         anyhow::ensure!((2..=64).contains(&req.steps), "steps must be in 2..=64, got {}", req.steps);
-        let t0 = Instant::now();
         let cfg = self.cfg().clone();
         let ref_len = self.weights.voice_len(req.voice)?;
         let plan = Plan::for_request(req.text_ids.len(), ref_len, req.max_patches, cfg.max_length)?;
@@ -821,6 +820,13 @@ impl CaramelGpu {
         self.prefill(&req.text_ids, req.voice, b, &plan)?;
         let _ = self.record(b, plan.cap, steps, sched.zero)?;
         self.rec = std::mem::take(&mut self.rec_tmp);
+        Ok(plan)
+    }
+
+    /// Generate `b` takes; returns each take's patches `[T][256]` and whether it stopped.
+    fn run_takes(&mut self, req: &CaramelRequest, b: usize, noise: &[Vec<f32>]) -> Result<(Vec<(Vec<f32>, bool)>, CaramelTiming)> {
+        let t0 = Instant::now();
+        let plan = self.prepare_takes(req, b, noise)?;
         let t_prep_end = Instant::now();
         let mut flow_ms = 0.0;
         let mut lm_ms = 0.0;
@@ -912,49 +918,104 @@ impl CaramelGpu {
         Ok((takes, decoded, timing, best))
     }
 
-    /// Streaming synthesis: one take, unmastered vocoder output in whole-patch chunks through `on_chunk`.
+    /// True incremental streaming synthesis: one take, unmastered vocoder output emitted in
+    /// whole-patch chunks through `on_chunk` as each chunk finishes generating.
     pub fn stream<F: FnMut(&[f32]) -> Result<bool>>(&mut self, req: &CaramelRequest, mut on_chunk: F) -> Result<CaramelResult> {
         let start = Instant::now();
         let one = CaramelRequest { best_of: 1, steps: if req.steps == 0 { 7 } else { req.steps }, ..req.clone() };
+        anyhow::ensure!((2..=64).contains(&one.steps), "steps must be in 2..=64, got {}", one.steps);
         let ref_len = self.weights.voice_len(one.voice)?;
         let plan = Plan::for_request(one.text_ids.len(), ref_len, one.max_patches, self.cfg().max_length)?;
-        let noise = inject_or_draw_noise(one.seed, 1, plan.cap, None);
-        let (takes, mut timing) = match self.run_takes(&one, 1, &noise) {
-            Ok(v) => v,
-            Err(e) if e.to_string() == "cancelled" => return Ok(early_stop(CaramelStop::Cancelled, start)),
-            Err(e) if e.to_string() == "deadline exceeded" => return Ok(early_stop(CaramelStop::Deadline, start)),
-            Err(e) => return Err(e),
+        let deadline = one.deadline.and_then(|d| start.checked_add(d));
+        let check_stop = || -> Option<CaramelStop> {
+            if one.cancel.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed)) {
+                Some(CaramelStop::Cancelled)
+            } else if deadline.is_some_and(|d| Instant::now() >= d) {
+                Some(CaramelStop::Deadline)
+            } else {
+                None
+            }
         };
-        let take = &takes[0];
-        let patches = take.0.len() / 256;
-        let per_chunk = (one.chunk_frames.max(4) / 4).min(patches.max(1));
+        if let Some(stop) = check_stop() {
+            return Ok(CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing: CaramelTiming::default(), best: None, patches: 0, stop });
+        }
+        let noise = inject_or_draw_noise(one.seed, 1, plan.cap, None);
+        let plan = self.prepare_takes(&one, 1, &noise)?;
+        let prep_ms = start.elapsed().as_secs_f64() * 1e3;
         self.vocoder.reset_state(&self.gpu)?;
+        self.gpu.run_items(&[Item::Fill(&self.act, (self.lay.x * 4) as u64, (256 * 4) as u64, 0, true)], 1)?;
+        let per_chunk = (one.chunk_frames.max(4) / 4).max(1);
+        let mut chunk_start = 0usize;
+        let mut sent = 0usize;
+        let mut flow_ms = 0.0;
+        let mut lm_ms = 0.0;
         let mut vocoder_ms = 0.0;
         let mut ttfa_ms = 0.0;
-        let mut sent = 0;
-        let mut stop = stop_of(take, patches, &one);
-        while sent < patches {
-            let n = per_chunk.min(patches - sent);
-            let t = Instant::now();
-            let wav = self.vocoder.decode(&self.gpu, &take.0[sent * 256..(sent + n) * 256], true)?;
-            vocoder_ms += t.elapsed().as_secs_f64() * 1e3;
-            if ttfa_ms == 0.0 {
-                ttfa_ms = start.elapsed().as_secs_f64() * 1e3;
+        let mut stop = CaramelStop::MaxPatches;
+        for i in 0..plan.cap {
+            if let Some(s) = check_stop() {
+                stop = s;
+                break;
             }
-            sent += n;
-            if !on_chunk(&wav)? {
-                stop = CaramelStop::ConsumerClosed;
+            let pos = (plan.prefix_len + i) as u32;
+            write_u32_at(&self.gpu, &self.aux, AUX_LMPOS, &[pos])?;
+            write_u32_at(&self.gpu, &self.aux, AUX_LMSLOT, &[pos])?;
+            write_u32_at(&self.gpu, &self.aux, AUX_PATCH, &[i as u32])?;
+            let tf = Instant::now();
+            self.gpu.submit_recorded(self.rec_flow_all.as_ref().expect("flow_all recorded"))?;
+            flow_ms += tf.elapsed().as_secs_f64() * 1e3;
+            let tl = Instant::now();
+            self.gpu.submit_recorded(&self.rec[0].2)?;
+            lm_ms += tl.elapsed().as_secs_f64() * 1e3;
+            let logits = read_f32_at(&self.gpu, &self.act, self.lay.stop_logits, 2)?;
+            let eos = i > 2 && logits[1] > logits[0];
+            let pending_patches = (i + 1) - chunk_start;
+            let flush = pending_patches >= per_chunk || eos || (i + 1 == plan.cap);
+            if flush && pending_patches > 0 {
+                if let Some(s) = check_stop() {
+                    stop = s;
+                    break;
+                }
+                let patch_slice = read_f32_at(&self.gpu, &self.act, self.lay.patches + chunk_start * 256, pending_patches * 256)?;
+                let tv = Instant::now();
+                let wav = self.vocoder.decode(&self.gpu, &patch_slice, true)?;
+                vocoder_ms += tv.elapsed().as_secs_f64() * 1e3;
+                if let Some(s) = check_stop() {
+                    stop = s;
+                    break;
+                }
+                if ttfa_ms == 0.0 {
+                    ttfa_ms = start.elapsed().as_secs_f64() * 1e3;
+                }
+                sent += pending_patches;
+                chunk_start = i + 1;
+                if !on_chunk(&wav)? {
+                    stop = CaramelStop::ConsumerClosed;
+                    break;
+                }
+            }
+            if eos {
+                stop = CaramelStop::Eos;
                 break;
             }
         }
-        timing.vocoder_ms = vocoder_ms;
-        timing.ttfa_ms = ttfa_ms;
-        Ok(CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing, best: None, patches: sent, stop })
+        Ok(CaramelResult {
+            pcm: Vec::new(),
+            sample_rate: 48_000,
+            timing: CaramelTiming {
+                prep_ms,
+                prefill_ms: prep_ms,
+                flow_ms,
+                lm_ms,
+                vocoder_ms,
+                ttfa_ms,
+                ..Default::default()
+            },
+            best: None,
+            patches: sent,
+            stop,
+        })
     }
-}
-
-fn early_stop(stop: CaramelStop, start: Instant) -> CaramelResult {
-    CaramelResult { pcm: Vec::new(), sample_rate: 48_000, timing: CaramelTiming { ttfa_ms: start.elapsed().as_secs_f64() * 1e3, ..Default::default() }, best: None, patches: 0, stop }
 }
 
 /// Parity hooks used by the engine tests.
