@@ -3078,7 +3078,9 @@ impl Engine {
                 } else {
                     model::dory2::Dory2Quant::from_lookup(&lookup)?
                 };
-                let mut engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                let mut engine = model::dory2_gpu::Dory2Gpu::new_with_quant_and_spec(
+                    &gpu, &g, &sc, opts, quant, n_draft != 0,
+                )?;
                 if let Err(e) = engine.restore_kv_snapshot(&gpu) {
                     eprintln!("Dory2: kv snapshot restore failed: {e:#}");
                 }
@@ -3379,10 +3381,11 @@ impl Engine {
                     if let ModelGraph::Dory2(d) = graph {
                         let q = d.quant();
                         let w8 = if d.is_w8a8() { "+w8a8" } else { "" };
+                        let spec = if d.has_loop_drafter() { ", loop-spec q4_1" } else { "" };
                         if q == model::dory2::Dory2Quant::Bf16 {
-                            return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                            return format!("{rt} (dory2/per_loop{spec}, {} loops, max {})", d.default_loops(), d.max_loops());
                         }
-                        return format!("{rt} (dory2/per_loop, {}{w8}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
+                        return format!("{rt} (dory2/per_loop, {}{w8}{spec}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
                     }
                     return rt.into();
                 }

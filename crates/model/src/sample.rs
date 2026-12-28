@@ -1404,6 +1404,60 @@ pub fn verify_draft_tree_relaxed(
     }
 }
 
+/// Exact Leviathan/Chen speculative rejection sampling for a stochastic draft distribution
+/// `(draft_ids, draft_probs)` produced by `target_distribution(draft_logits, cfg)`:
+/// - Accepts `draft_tok` with probability `min(1, p(draft_tok) / q(draft_tok))`.
+/// - On rejection, draws from normalized `max(p - q, 0)`.
+/// Returns `(accepted, emitted_token)` with marginal distribution equal to `sample(target_logits, cfg)`.
+pub fn verify_draft_token_f32(
+    target_logits: &[f32],
+    draft_tok: u32,
+    draft_ids: &[u32],
+    draft_probs: &[f32],
+    cfg: &SampleCfg,
+    rng: &mut Rng,
+) -> (bool, u32) {
+    if cfg.temp <= 0.0 {
+        let win = argmax(target_logits);
+        return (win == draft_tok, win);
+    }
+    let (p_ids, p_probs) = target_distribution(target_logits, cfg);
+    if p_ids.is_empty() {
+        return (draft_tok == 0, 0);
+    }
+    let p_d = p_ids
+        .iter()
+        .position(|&id| id == draft_tok)
+        .map(|i| p_probs[i])
+        .unwrap_or(0.0);
+    let q_d = draft_ids
+        .iter()
+        .position(|&id| id == draft_tok)
+        .map(|i| draft_probs[i])
+        .unwrap_or(0.0);
+    if q_d > 0.0 && (p_d >= q_d || rng.next_f64() < f64::from(p_d) / f64::from(q_d)) {
+        return (true, draft_tok);
+    }
+    let res: Vec<f32> = p_ids
+        .iter()
+        .zip(&p_probs)
+        .map(|(&id, &p)| {
+            let q = draft_ids
+                .iter()
+                .position(|&did| did == id)
+                .map(|j| draft_probs[j])
+                .unwrap_or(0.0);
+            (p - q).max(0.0)
+        })
+        .collect();
+    let res_sum: f64 = res.iter().map(|&w| f64::from(w)).sum();
+    if res_sum > 0.0 {
+        (false, draw_from_probs(&p_ids, &res, rng))
+    } else {
+        (false, draw_from_probs(&p_ids, &p_probs, rng))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2877,5 +2931,42 @@ mod tests {
             .sum::<f64>()
             * 0.5;
         assert!(tv < 0.008, "Gumbel-Max TV distance {tv:.5} exceeded 0.008 (counts={counts:?}, expected={expected:?})");
+    }
+
+    #[test]
+    fn verify_draft_token_f32_matches_target_distribution() {
+        let target_logits = [2.2f32, 1.8, 1.2, 0.7, 0.0, -0.8, -2.5, -5.0];
+        let cases = [
+            // Mismatched draft distribution with overlapping nucleus
+            ([0.5f32, 2.5, 1.5, 0.2, 1.1, -0.5, -1.0, -3.0], SampleCfg { temp: 0.9, top_k: 6, top_p: 0.92, min_p: 0.0, presence_penalty: 0.0 }),
+            // Draft favors low-probability / min_p-filtered tokens
+            ([-3.0f32, -2.0, -1.0, 0.0, 1.0, 2.0, 2.5, 3.0], SampleCfg { temp: 1.0, top_k: 0, top_p: 0.95, min_p: 0.1, presence_penalty: 0.0 }),
+            // Disjoint support between draft and target
+            ([-10.0f32, -10.0, -10.0, -10.0, -10.0, -10.0, 2.0, 2.5], SampleCfg { temp: 0.8, top_k: 4, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 }),
+        ];
+        let trials = 100_000usize;
+        for (ci, (draft_logits, cfg)) in cases.iter().enumerate() {
+            let (t_ids, t_probs) = target_distribution(&target_logits, cfg);
+            let mut target_pdf = [0.0f64; 8];
+            for (&id, &p) in t_ids.iter().zip(&t_probs) {
+                target_pdf[id as usize] = f64::from(p);
+            }
+            let (d_ids, d_probs) = target_distribution(draft_logits, cfg);
+            let mut counts = [0usize; 8];
+            let mut rng = Rng::new(0xD042_0001u64 + ci as u64);
+            for _ in 0..trials {
+                let dtok = draw_from_probs(&d_ids, &d_probs, &mut rng);
+                let (_, tok) = verify_draft_token_f32(&target_logits, dtok, &d_ids, &d_probs, cfg, &mut rng);
+                counts[tok as usize] += 1;
+            }
+            let tvd: f64 = (0..8)
+                .map(|i| (counts[i] as f64 / trials as f64 - target_pdf[i]).abs())
+                .sum::<f64>()
+                * 0.5;
+            assert!(
+                tvd < 0.01,
+                "case {ci}: empirical TVD {tvd:.5} too large ({counts:?} vs {target_pdf:?})"
+            );
+        }
     }
 }
