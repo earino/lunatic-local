@@ -2378,7 +2378,7 @@ impl Dory2Gpu {
         };
         #[cfg(target_os = "macos")]
         let use_snap_hist = loop_spec_on
-            || dory2_memory_bytes(&self.cfg, self.opts.ctx, self.opts.max_loops)
+            || dory2_memory_bytes_quant(&self.cfg, self.opts.ctx, self.opts.max_loops, self.quant)
                 .saturating_add(spec_hist_bytes(&self.cfg, self.opts.max_loops))
                 .saturating_add(512u64 << 20)
                 <= gpu.device_local_heap_bytes();
