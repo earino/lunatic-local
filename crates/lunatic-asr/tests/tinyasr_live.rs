@@ -67,18 +67,92 @@ fn tinyasr_flip_flop_lru_benchmark() {
     assert!(!txt_explicit.trim().is_empty());
     assert!(timing_cold.timestamps_exact);
     assert!(!timing_cold.words.is_empty());
-    if clips.len() >= 2 {
-        let shortlist = format!("{},{}", clips[0].0, clips[1].0);
-        let (txt_short, _) = eng1
+    assert_eq!(timing_cold.detected_language.as_deref(), Some(*tag0));
+    assert_eq!(timing_cold.detected_language_prob, None);
+    assert!(timing_cold.vad_ms > 0.0, "expected vad_ms > 0 with default skip_vad=false");
+
+    let (txt_skip, timing_skip) = eng1
+        .transcribe(
+            pcm0,
+            &TranscribeOptions {
+                language: Some((*tag0).to_string()),
+                skip_vad: true,
+                ..Default::default()
+            },
+        )
+        .expect("explicit lang skip_vad=true");
+    assert!(!txt_skip.trim().is_empty());
+    assert_eq!(timing_skip.detected_language.as_deref(), Some(*tag0));
+    assert_eq!(timing_skip.detected_language_prob, None);
+    assert_eq!(timing_skip.vad_ms, 0.0, "skip_vad=true must bypass Silero VAD");
+
+    let shortlist = if clips.len() >= 2 {
+        format!("{},{}", clips[0].0, clips[1].0)
+    } else if let Ok(Some(layout)) = model::tinyasr::discover_tinyasr(dir) {
+        let other = layout
+            .packs
+            .iter()
+            .flat_map(|p| p.langs.iter())
+            .find(|l| !l.eq_ignore_ascii_case(tag0));
+        match (layout.lid_path.is_some(), other) {
+            (true, Some(other_lang)) => format!("{tag0},{other_lang}"),
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    if !shortlist.is_empty() {
+        let (txt_short, t_short) = eng1
             .transcribe(
                 pcm0,
                 &TranscribeOptions {
-                    language: Some(shortlist),
+                    language: Some(shortlist.clone()),
                     ..Default::default()
                 },
             )
             .expect("shortlist lang");
         assert_eq!(txt_short, txt_explicit);
+        assert_eq!(t_short.detected_language.as_deref(), Some(*tag0));
+        let p = t_short.detected_language_prob.expect("shortlist sets detected_language_prob");
+        assert!((0.0..=1.0).contains(&p) && p > 0.0, "unexpected prob {p}");
+        assert!(t_short.vad_ms > 0.0, "expected vad_ms > 0 for shortlist with skip_vad=false");
+
+        let (txt_short_skip, t_short_skip) = eng1
+            .transcribe(
+                pcm0,
+                &TranscribeOptions {
+                    language: Some(shortlist.clone()),
+                    skip_vad: true,
+                    ..Default::default()
+                },
+            )
+            .expect("shortlist lang skip_vad=true");
+        assert!(!txt_short_skip.trim().is_empty());
+        assert_eq!(t_short_skip.detected_language.as_deref(), Some(*tag0));
+        assert!(t_short_skip.detected_language_prob.is_some());
+        assert_eq!(t_short_skip.vad_ms, 0.0, "skip_vad=true must bypass Silero VAD for shortlist");
+        let (txt_sil_skip, t_sil_skip) = eng1
+            .transcribe(
+                &silence,
+                &TranscribeOptions {
+                    language: Some(shortlist.clone()),
+                    skip_vad: true,
+                    ..Default::default()
+                },
+            )
+            .expect("silence shortlist skip_vad=true");
+        assert!(txt_sil_skip.trim().is_empty());
+        assert_eq!(t_sil_skip.detected_language, None);
+        assert_eq!(t_sil_skip.detected_language_prob, None);
+        assert_eq!(t_sil_skip.vad_ms, 0.0);
+        println!(
+            "  shortlist={shortlist} skip_vad=false: det={:?} prob={:?} vad={:.1}ms text={txt_short:?}",
+            t_short.detected_language, t_short.detected_language_prob, t_short.vad_ms
+        );
+        println!(
+            "  shortlist={shortlist} skip_vad=true : det={:?} prob={:?} vad={:.1}ms text={txt_short_skip:?}",
+            t_short_skip.detected_language, t_short_skip.detected_language_prob, t_short_skip.vad_ms
+        );
     }
 
     // Mode A: max_packs = 1 -> every language flip-flop dynamically evicts & reloads!

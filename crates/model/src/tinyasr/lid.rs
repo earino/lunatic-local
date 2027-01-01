@@ -354,6 +354,16 @@ impl LidModel {
         pick(&self.langs, &self.sisters, &probs, candidates)
     }
 
+    /// Detect the spoken language among `candidates` without running Silero VAD slicing
+    /// (for callers that already pre-segmented speech).
+    pub fn detect_without_vad(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+        if audio.iter().all(|&s| s == 0.0) {
+            return None;
+        }
+        let probs = self.predict_fast(audio);
+        pick(&self.langs, &self.sisters, &probs, candidates)
+    }
+
     /// Detect the spoken language among `candidates` (returns `None` on silence or if no candidate is known).
     pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
         let speech = self.speech(audio);

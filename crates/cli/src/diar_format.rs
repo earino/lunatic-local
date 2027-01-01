@@ -320,7 +320,7 @@ pub fn format_verbose_json_diarized_with_voice_id(
         .collect();
     let mut v = json!({
         "task": task.as_str(),
-        "language": lang.unwrap_or("auto"),
+        "language": tm.detected_language.as_deref().or(lang).unwrap_or("auto"),
         "duration": dur,
         "text": text,
         "words": words_json(l, leading_space_words),
@@ -338,6 +338,14 @@ pub fn format_verbose_json_diarized_with_voice_id(
             "diar_ms": (l.diar_ms * 100.0).round() / 100.0,
         }
     });
+    if tm.vad_ms > 0.0 {
+        if let Some(usage) = v.get_mut("usage").and_then(Value::as_object_mut) {
+            usage.insert(
+                "vad_ms".to_string(),
+                json!((tm.vad_ms * 100.0).round() / 100.0),
+            );
+        }
+    }
     if let Some(attr) = attr {
         if let Some(usage) = v.get_mut("usage").and_then(Value::as_object_mut) {
             usage.insert(
@@ -933,5 +941,23 @@ mod tests {
             s,
             r#"{"task":"transcribe","language":"en","duration":2.0,"text":"hello world","words":[{"word":"hello","start":0.0,"end":1.0},{"word":"world","start":1.0,"end":2.0}],"timestamps_exact":false,"segments":[{"id":0,"start":0.0,"end":2.0,"text":"hello world"}],"usage":{"audio_s":2.0,"elapsed_ms":31.0,"rtfx":64.5,"mel_ms":1.0,"enc_ms":20.0,"dec_ms":10.0,"tokens":4}}"#
         );
+    }
+
+    #[test]
+    fn diarized_verbose_json_prefers_detected_language() {
+        let mut tm = tm_even("hola mundo", 1.0);
+        tm.detected_language = Some("es".into());
+        tm.detected_language_prob = Some(0.91);
+        tm.vad_ms = 4.567;
+        let l = label_words("hola mundo", &tm, &diar(50, 50, 1));
+        let s = format_verbose_json_diarized("hola mundo", &tm, Some("en,es"), Task::Transcribe, false, &l);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["language"], "es");
+        assert_eq!(v["usage"]["vad_ms"], 4.57);
+
+        tm.vad_ms = 0.0;
+        let s0 = format_verbose_json_diarized("hola mundo", &tm, Some("en,es"), Task::Transcribe, false, &l);
+        let v0: Value = serde_json::from_str(&s0).unwrap();
+        assert!(v0["usage"].get("vad_ms").is_none());
     }
 }

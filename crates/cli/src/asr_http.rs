@@ -616,7 +616,7 @@ fn format_response(text: &str, tm: &CohereTiming, lang: Option<&str>, response_f
             }
             let body = json!({
                 "task": task.as_str(),
-                "language": lang.unwrap_or("auto"),
+                "language": tm.detected_language.as_deref().or(lang).unwrap_or("auto"),
                 "duration": dur,
                 "text": text,
                 "words": words_json,
@@ -1874,6 +1874,40 @@ mod tests {
         assert_eq!(v["segments"][0]["avg_logprob"], json!(-0.2346));
         assert_eq!(v["segments"][0]["compression_ratio"], json!(1.1111));
         assert_eq!(v["usage"]["vad_ms"], json!(2.5));
+    }
+
+    #[test]
+    fn verbose_json_prefers_detected_language_over_request_string() {
+        let tm_detected = CohereTiming {
+            audio_s: 3.0,
+            total_ms: 40.0,
+            vad_ms: 5.25,
+            detected_language: Some("es".into()),
+            detected_language_prob: Some(0.94),
+            ..Default::default()
+        };
+        let (s, _) = format_transcription_response("hola mundo", &tm_detected, Some("en,es"), "verbose_json");
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["language"], json!("es"));
+        assert_eq!(v["usage"]["vad_ms"], json!(5.25));
+
+        let (s_auto, _) = format_transcription_response("hola mundo", &tm_detected, None, "verbose_json");
+        let v_auto: Value = serde_json::from_str(&s_auto).unwrap();
+        assert_eq!(v_auto["language"], json!("es"));
+
+        let tm_none = CohereTiming {
+            audio_s: 3.0,
+            total_ms: 40.0,
+            ..Default::default()
+        };
+        let (s_fb, _) = format_transcription_response("hello", &tm_none, Some("en"), "verbose_json");
+        let v_fb: Value = serde_json::from_str(&s_fb).unwrap();
+        assert_eq!(v_fb["language"], json!("en"));
+        assert!(v_fb["usage"].get("vad_ms").is_none());
+
+        let (s_fb_auto, _) = format_transcription_response("hello", &tm_none, None, "verbose_json");
+        let v_fb_auto: Value = serde_json::from_str(&s_fb_auto).unwrap();
+        assert_eq!(v_fb_auto["language"], json!("auto"));
     }
 
     #[test]

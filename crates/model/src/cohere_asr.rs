@@ -90,6 +90,10 @@ pub struct CohereTiming {
     pub compression_ratio: Option<f32>,
     /// Pre-ASR Silero VAD elapsed time in milliseconds (`0.0` when VAD did not run).
     pub vad_ms: f64,
+    /// Language code resolved by the engine (e.g., `tinylid` winner or forced language).
+    pub detected_language: Option<String>,
+    /// Language identification probability when auto/shortlist detection ran (`None` when forced).
+    pub detected_language_prob: Option<f32>,
 }
 
 /// Character-proportional fallback word timestamps over `[offset_s, offset_s + duration_s]`.

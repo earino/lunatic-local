@@ -344,6 +344,8 @@ pub struct TranscribeOptions {
     pub max_tokens: usize,
     /// Whisper built-in silence & hallucination-loop suppression thresholds.
     pub whisper_filter: WhisperFilterOptions,
+    /// Skip internal Silero VAD segmentation (for callers that already ran VAD).
+    pub skip_vad: bool,
 }
 
 impl Default for TranscribeOptions {
@@ -355,6 +357,7 @@ impl Default for TranscribeOptions {
             punctuation: true,
             max_tokens: 448,
             whisper_filter: WhisperFilterOptions::default(),
+            skip_vad: false,
         }
     }
 }
@@ -711,7 +714,7 @@ impl AsrEngine {
             BackendEngine::WhisperCpu(e) => {
                 e.transcribe_with_filter(pcm_16k_mono, lang, opts.task.as_str(), opts.max_tokens, &opts.whisper_filter)
             }
-            BackendEngine::TinyAsr(e) => e.transcribe(pcm_16k_mono, lang),
+            BackendEngine::TinyAsr(e) => e.transcribe_with_options(pcm_16k_mono, lang, opts.skip_vad),
             #[cfg(feature = "cuda")]
             BackendEngine::CohereCuda(e) => {
                 e.transcribe(pcm_16k_mono, lang, &opts.mode, opts.punctuation, opts.max_tokens)

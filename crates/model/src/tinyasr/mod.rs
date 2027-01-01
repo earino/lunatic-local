@@ -519,14 +519,23 @@ impl TinyAsrEngine {
         pcm_16k_mono: &[f32],
         lang: Option<&str>,
     ) -> Result<(String, CohereTiming)> {
+        self.transcribe_with_options(pcm_16k_mono, lang, false)
+    }
+
+    pub fn transcribe_with_options(
+        &mut self,
+        pcm_16k_mono: &[f32],
+        lang: Option<&str>,
+        skip_vad: bool,
+    ) -> Result<(String, CohereTiming)> {
         let t0 = Instant::now();
         let audio_s = pcm_16k_mono.len() as f64 / 16_000.0;
         let candidates = parse_lang_candidates(lang, &self.available_langs)?;
         let mut shared_vad_probs: Option<Vec<f32>> = None;
         let mut vad_ms = 0.0f64;
         let mut lid_ms = 0.0f64;
-        let resolved_lang = if candidates.len() == 1 {
-            candidates[0].clone()
+        let (resolved_lang, detected_prob) = if candidates.len() == 1 {
+            (candidates[0].clone(), None)
         } else {
             let Some(ref lid) = self.lid else {
                 bail!(
@@ -536,27 +545,38 @@ impl TinyAsrEngine {
                     self.layout.root.display()
                 );
             };
-            let t_vad = Instant::now();
-            let vad_probs = text::compute_vad_probs(&self.vad, pcm_16k_mono);
-            vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
-            let lid_chunks = pcm_16k_mono.len() / vad::CHUNK;
             let cand_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            let t_lid = Instant::now();
-            let detected = par::with_threads(self.threads, || {
-                lid.detect_with_vad_probs(pcm_16k_mono, &vad_probs[..lid_chunks.min(vad_probs.len())], &cand_refs)
-            });
-            lid_ms = t_lid.elapsed().as_secs_f64() * 1000.0;
-            shared_vad_probs = Some(vad_probs);
+            let detected = if skip_vad {
+                let t_lid = Instant::now();
+                let d = par::with_threads(self.threads, || {
+                    lid.detect_without_vad(pcm_16k_mono, &cand_refs)
+                });
+                lid_ms = t_lid.elapsed().as_secs_f64() * 1000.0;
+                d
+            } else {
+                let t_vad = Instant::now();
+                let vad_probs = text::compute_vad_probs(&self.vad, pcm_16k_mono);
+                vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
+                let lid_chunks = pcm_16k_mono.len() / vad::CHUNK;
+                let t_lid = Instant::now();
+                let d = par::with_threads(self.threads, || {
+                    lid.detect_with_vad_probs(pcm_16k_mono, &vad_probs[..lid_chunks.min(vad_probs.len())], &cand_refs)
+                });
+                lid_ms = t_lid.elapsed().as_secs_f64() * 1000.0;
+                shared_vad_probs = Some(vad_probs);
+                d
+            };
             match detected {
-                Some((code, _prob)) => code,
+                Some((code, prob)) => (code, Some(prob)),
                 None => {
-                    // Silence / no speech detected by VAD: return empty transcript without loading a pack.
+                    // Silence / no speech detected: return empty transcript without loading a pack.
                     return Ok((
                         String::new(),
                         CohereTiming {
                             audio_s,
                             total_ms: t0.elapsed().as_secs_f64() * 1000.0,
                             timestamps_exact: true,
+                            vad_ms,
                             ..Default::default()
                         },
                     ));
@@ -591,13 +611,14 @@ impl TinyAsrEngine {
             .ok_or_else(|| anyhow::anyhow!("pack does not contain language '{resolved_lang}'"))?;
 
         let (words, st) = par::with_threads(threads, || {
-            text::transcribe_recording(
+            text::transcribe_recording_with_options(
                 model,
                 &self.vad,
                 pcm_16k_mono,
                 lang_idx,
                 beam,
                 shared_vad_probs.as_deref(),
+                skip_vad,
             )
         });
         // Paragraph / line-break formatting (`tinypar`) for long finished recordings: inserts `\n` /
@@ -649,6 +670,9 @@ impl TinyAsrEngine {
                 n_tokens: word_ts.len(),
                 words: word_ts,
                 timestamps_exact: true,
+                vad_ms: total_vad_ms,
+                detected_language: Some(resolved_lang),
+                detected_language_prob: detected_prob,
                 ..Default::default()
             },
         ))

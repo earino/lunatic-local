@@ -201,6 +201,20 @@ pub fn transcribe_recording(
     beam: usize,
     precomputed_vad: Option<&[f32]>,
 ) -> (Vec<Word>, StageTiming) {
+    transcribe_recording_with_options(model, vad, audio, lang, beam, precomputed_vad, false)
+}
+
+/// Same as [`transcribe_recording`], optionally bypassing Silero VAD and silence/EOU cuts when
+/// `skip_vad` is `true` (for callers supplying pre-segmented speech).
+pub fn transcribe_recording_with_options(
+    model: &PackModel,
+    vad: &Vad,
+    audio: &[f32],
+    lang: usize,
+    beam: usize,
+    precomputed_vad: Option<&[f32]>,
+    skip_vad: bool,
+) -> (Vec<Word>, StageTiming) {
     let mut timing = StageTiming::default();
     if audio.is_empty() {
         return (Vec::new(), timing);
@@ -209,31 +223,36 @@ pub fn transcribe_recording(
     let mut padded = vec![0.0f32; total_frames * FR];
     padded[..audio.len()].copy_from_slice(audio);
 
-    let owned_probs;
-    let vad_probs = match precomputed_vad {
-        Some(p) => p,
-        None => {
-            let t_vad = std::time::Instant::now();
-            owned_probs = compute_vad_probs(vad, audio);
-            timing.vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
-            &owned_probs
-        }
-    };
+    let vf = if skip_vad {
+        vec![true; total_frames]
+    } else {
+        let owned_probs;
+        let vad_probs = match precomputed_vad {
+            Some(p) => p,
+            None => {
+                let t_vad = std::time::Instant::now();
+                owned_probs = compute_vad_probs(vad, audio);
+                timing.vad_ms = t_vad.elapsed().as_secs_f64() * 1000.0;
+                &owned_probs
+            }
+        };
 
-    // Map per-512-sample probabilities to per-40ms-frame hysteresis speech flags.
-    let mut vf = vec![false; total_frames];
-    let mut vad_in = false;
-    let mut vad_idx = 0usize;
-    let (vad_on, vad_off) = (model.vad_on, model.vad_off);
-    for (f, slot) in vf.iter_mut().enumerate() {
-        let end = (f + 1) * FR;
-        while (vad_idx + 1) * VAD_CHUNK <= end && vad_idx < vad_probs.len() {
-            let p = vad_probs[vad_idx];
-            vad_in = p > vad_on || (vad_in && p > vad_off);
-            vad_idx += 1;
+        // Map per-512-sample probabilities to per-40ms-frame hysteresis speech flags.
+        let mut vf = vec![false; total_frames];
+        let mut vad_in = false;
+        let mut vad_idx = 0usize;
+        let (vad_on, vad_off) = (model.vad_on, model.vad_off);
+        for (f, slot) in vf.iter_mut().enumerate() {
+            let end = (f + 1) * FR;
+            while (vad_idx + 1) * VAD_CHUNK <= end && vad_idx < vad_probs.len() {
+                let p = vad_probs[vad_idx];
+                vad_in = p > vad_on || (vad_in && p > vad_off);
+                vad_idx += 1;
+            }
+            *slot = vad_in;
         }
-        *slot = vad_in;
-    }
+        vf
+    };
 
     let lang_info = &model.langs[lang];
     let mut all_words: Vec<Word> = Vec::new();
