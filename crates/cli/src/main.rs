@@ -1390,6 +1390,7 @@ fn main() -> Result<()> {
                     let vad_cfg = lunatic_local::asr_http::VadConfig {
                         model: vad_m,
                         default_enabled: vad_default,
+                        default_skip_internal_vad: no_vad_flag,
                         default_options: vad_opts,
                         default_whisper_filter: whisper_filter,
                     };
@@ -1797,6 +1798,7 @@ fn main() -> Result<()> {
             let vad_cfg = lunatic_local::asr_http::VadConfig {
                 model: vad_m,
                 default_enabled: vad_default,
+                default_skip_internal_vad: no_vad_flag,
                 default_options: vad_opts,
                 default_whisper_filter: whisper_filter,
             };
@@ -1817,6 +1819,7 @@ fn main() -> Result<()> {
                             mode,
                             max_tokens,
                             whisper_filter: vad_cfg.default_whisper_filter,
+                            skip_vad: vad_cfg.default_skip_internal_vad,
                             ..Default::default()
                         })?;
                         filtered.remap_timing(&text, &mut tm);
@@ -1829,6 +1832,7 @@ fn main() -> Result<()> {
                         mode,
                         max_tokens,
                         whisper_filter: vad_cfg.default_whisper_filter,
+                        skip_vad: vad_cfg.default_skip_internal_vad,
                         ..Default::default()
                     })?
                 };
